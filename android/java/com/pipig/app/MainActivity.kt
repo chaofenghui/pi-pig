@@ -1,0 +1,87 @@
+package com.pipig.app
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+
+/**
+ * Settings / onboarding screen. The pig itself lives in PigService's overlay;
+ * this Activity only configures the LLM endpoint and grants permissions.
+ * Deliberately tiny: three fields, one button.
+ */
+class MainActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
+
+        val pad = (24 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad * 2, pad, pad)
+        }
+        root.addView(TextView(this).apply {
+            text = "🐷 Pi Pig — 语音桌面小猪"
+            textSize = 22f
+        })
+        root.addView(TextView(this).apply {
+            text = "小猪会在桌面上跑来跑去。点它一下说话，再点一下停止；双击切换持续对话。回复自动朗读。"
+            textSize = 14f
+        })
+
+        fun field(label: String, key: String, default: String, password: Boolean = false): EditText {
+            root.addView(TextView(this).apply { text = label; textSize = 13f; setPadding(0, pad / 2, 0, 0) })
+            return EditText(this).apply {
+                setText(prefs.getString(key, default))
+                if (password) inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                root.addView(this)
+            }
+        }
+        val url = field("Base URL（OpenAI 兼容接口）", "base_url", "https://api.deepseek.com/v1")
+        val key = field("API Key", "api_key", "", password = true)
+        val model = field("模型", "model", "deepseek-chat")
+
+        root.addView(Button(this).apply {
+            text = "保存并启动小猪"
+            setOnClickListener {
+                prefs.edit()
+                    .putString("base_url", url.text.toString().trim())
+                    .putString("api_key", key.text.toString().trim())
+                    .putString("model", model.text.toString().trim())
+                    .apply()
+                if (!Settings.canDrawOverlays(this@MainActivity)) {
+                    Toast.makeText(this@MainActivity, "请允许「显示在其他应用上层」，小猪才能出现在桌面", Toast.LENGTH_LONG).show()
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    return@setOnClickListener
+                }
+                requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
+                startPig()
+                finish()
+            }
+        })
+        setContentView(root)
+
+        // Already configured + permission granted → straight to the pig
+        if (prefs.getString("api_key", "")!!.isNotEmpty() && Settings.canDrawOverlays(this)) {
+            startPig()
+            finish()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1) startPig()
+    }
+
+    private fun startPig() {
+        val i = Intent(this, PigService::class.java)
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+    }
+}

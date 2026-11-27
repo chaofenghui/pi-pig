@@ -1,0 +1,47 @@
+{
+  "base": {
+    "load_s": 2.3,
+    "sets": {
+      "A_piper": {
+        "avg_cer_pct": 23.57,
+        "avg_rtf": 0.2539,
+        "realtime_x": 3.94
+      },
+      "B_sapi": {
+        "avg_cer_pct": 13.78,
+        "avg_rtf": 0.1676,
+        "realtime_x": 5.97
+      }
+    }
+  },
+  "small": {
+    "load_s": 2.29,
+    "sets": {
+      "A_piper": {
+        "avg_cer_pct": 7.71,
+        "avg_rtf": 0.7271,
+        "realtime_x": 1.38
+      },
+      "B_sapi": {
+        "avg_cer_pct": 2.71,
+        "avg_rtf": 0.5007,
+        "realtime_x": 2.0
+      }
+    }
+  },
+  "medium": {
+    "load_s": 6.17,
+    "sets": {
+      "A_piper": {
+        "avg_cer_pct": 2.5,
+        "avg_rtf": 2.0884,
+        "realtime_x": 0.48
+      },
+      "B_sapi": {
+        "avg_cer_pct": 11.28,
+        "avg_rtf": 1.4306,
+        "realtime_x": 0.7
+      }
+    }
+  }
+}

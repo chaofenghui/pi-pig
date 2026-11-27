@@ -1,0 +1,50 @@
+{
+  "base|A_piper": {
+    "micro_cer": 19.75,
+    "err": 16,
+    "chars": 81,
+    "rtf": 0.2539,
+    "x": 3.94,
+    "load_s": 2.3
+  },
+  "base|B_sapi": {
+    "micro_cer": 6.17,
+    "err": 5,
+    "chars": 81,
+    "rtf": 0.1676,
+    "x": 5.97,
+    "load_s": 2.3
+  },
+  "small|A_piper": {
+    "micro_cer": 12.35,
+    "err": 10,
+    "chars": 81,
+    "rtf": 0.7271,
+    "x": 1.38,
+    "load_s": 2.29
+  },
+  "small|B_sapi": {
+    "micro_cer": 3.7,
+    "err": 3,
+    "chars": 81,
+    "rtf": 0.5007,
+    "x": 2.0,
+    "load_s": 2.29
+  },
+  "medium|A_piper": {
+    "micro_cer": 3.7,
+    "err": 3,
+    "chars": 81,
+    "rtf": 2.0884,
+    "x": 0.48,
+    "load_s": 6.17
+  },
+  "medium|B_sapi": {
+    "micro_cer": 2.47,
+    "err": 2,
+    "chars": 81,
+    "rtf": 1.4306,
+    "x": 0.7,
+    "load_s": 6.17
+  }
+}

@@ -1,0 +1,301 @@
+package com.pipig.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.view.Choreographer
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
+import java.nio.ByteBuffer
+import kotlin.math.abs
+
+/**
+ * The pig lives here: a full-screen transparent overlay (TYPE_APPLICATION_OVERLAY)
+ * that is NOT touchable except on the pig itself — touches elsewhere fall through
+ * to the launcher, so the phone stays fully usable while the pig wanders.
+ *
+ * Voice loop: tap pig → SpeechRecognizer (on-device when available) → Rust LLM
+ * call on a worker thread → TTS speaks the reply → bubble shows it. Double-tap
+ * toggles continuous mode (re-arms the recognizer after each turn).
+ */
+class PigService : Service(), Choreographer.FrameCallback {
+    private lateinit var wm: WindowManager
+    private lateinit var overlay: FrameLayout
+    private lateinit var pigView: ImageView
+    private lateinit var bubble: TextView
+    private lateinit var params: WindowManager.LayoutParams
+    private val handler = Handler(Looper.getMainLooper())
+    private var tts: TextToSpeech? = null
+    private var recognizer: SpeechRecognizer? = null
+    private var listening = false
+    private var continuous = false
+    private var busy = false
+    private var screenW = 1080
+    private var screenH = 2400
+    private var frameBuf: ByteBuffer? = null
+    private var bitmap: android.graphics.Bitmap? = null
+
+    // drag state
+    private var downX = 0f
+    private var downY = 0f
+    private var dragging = false
+    private var lastTap = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        startInForeground()
+
+        PigNative.initLog()
+        PigNative.loadAssets(this)
+
+        val dm = resources.displayMetrics
+        screenW = dm.widthPixels
+        screenH = dm.heightPixels
+        val pigH = (dm.density * 110).toInt() // ~110dp tall pig
+        PigNative.init(screenW, screenH, pigH)
+
+        wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        buildOverlay()
+
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) tts?.language = java.util.Locale.CHINESE
+        }
+
+        Choreographer.getInstance().postFrameCallback(this)
+        handler.postDelayed({ showBubble("👋 点我说话，双击持续对话") }, 1200)
+    }
+
+    private fun startInForeground() {
+        val channelId = "pipig"
+        if (Build.VERSION.SDK_INT >= 26) {
+            val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            nm.createNotificationChannel(NotificationChannel(channelId, "Pi Pig", NotificationManager.IMPORTANCE_LOW))
+            val n: Notification = Notification.Builder(this, channelId)
+                .setContentTitle("🐷 Pi Pig 在桌面上")
+                .setContentText("点小猪说话 · 双击持续对话")
+                .setSmallIcon(android.R.drawable.ic_menu_compass)
+                .build()
+            startForeground(1, n)
+        }
+    }
+
+    private fun buildOverlay() {
+        overlay = FrameLayout(this)
+        pigView = ImageView(this)
+        bubble = TextView(this).apply {
+            visibility = View.GONE
+            textSize = 13f
+            setTextColor(0xFF333333.toInt())
+            setBackgroundColor(0xF2FFFFFF.toInt())
+            setPadding(24, 16, 24, 16)
+            maxWidth = (resources.displayMetrics.density * 260).toInt()
+        }
+        overlay.addView(bubble)
+        overlay.addView(pigView)
+
+        val type = if (Build.VERSION.SDK_INT >= 26)
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        else @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+
+        params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            type,
+            // NOT_FOCUSABLE + NOT_TOUCHABLE would block the pig too; instead we
+            // keep the window touchable but return false from touch handling
+            // outside the pig — with FLAG_NOT_TOUCH_MODAL the rest falls through.
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        params.gravity = Gravity.TOP or Gravity.START
+
+        // Full-screen overlay swallows all touches on some launchers even with
+        // NOT_TOUCH_MODAL. The robust pattern: a tiny window sized to the pig,
+        // moved as the pig walks. Touches outside it never reach us.
+        params.width = PigNative.pigW()
+        params.height = PigNative.pigH() + 200 // bubble headroom
+        params.x = PigNative.pigX()
+        params.y = PigNative.pigY() - 200
+
+        pigView.setOnTouchListener { _, ev -> onTouchPig(ev) }
+        wm.addView(overlay, params)
+    }
+
+    private fun onTouchPig(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX; downY = ev.rawY; dragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.rawX - downX
+                val dy = ev.rawY - downY
+                if (dragging || abs(dx) > 24 || abs(dy) > 24) {
+                    dragging = true
+                    PigNative.dragTo((ev.rawX - PigNative.pigW() / 2).toInt(), (ev.rawY - PigNative.pigH() / 2).toInt())
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (dragging) {
+                    PigNative.dragEnd()
+                } else {
+                    val now = System.currentTimeMillis()
+                    if (now - lastTap < 350) {
+                        continuous = !continuous
+                        showBubble(if (continuous) "🎧 持续对话开 — 直接说话" else "🔇 持续对话关")
+                        if (continuous && !listening && !busy) startListening()
+                    } else {
+                        if (listening) stopListening() else startListening()
+                    }
+                    lastTap = now
+                }
+            }
+        }
+        return true
+    }
+
+    // ── animation ──
+    override fun doFrame(frameTimeNanos: Long) {
+        val rgba = PigNative.tick()
+        val w = PigNative.pigW()
+        val h = PigNative.pigH()
+        if (rgba.isNotEmpty() && w > 0 && h > 0) {
+            val bmp = bitmap?.takeIf { it.width == w && it.height == h }
+                ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also { bitmap = it }
+            val buf = frameBuf?.takeIf { it.capacity() == rgba.size } ?: ByteBuffer.allocate(rgba.size).also { frameBuf = it }
+            buf.clear(); buf.put(rgba); buf.rewind()
+            bmp.copyPixelsFromBuffer(buf)
+            pigView.setImageBitmap(bmp)
+            pigView.layout(0, 200, w, 200 + h)
+            bubble.layout(0, 0, bubble.measuredWidth.coerceAtLeast(1), 190)
+        }
+        // move the window with the pig
+        val nx = PigNative.pigX()
+        val ny = PigNative.pigY() - 200
+        if (nx != params.x || ny != params.y) {
+            params.x = nx; params.y = ny
+            try { wm.updateViewLayout(overlay, params) } catch (_: Exception) {}
+        }
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    // ── voice ──
+    private fun startListening() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showBubble("⚠️ 本机没有语音识别服务")
+            return
+        }
+        recognizer?.destroy()
+        recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onResults(results: Bundle?) {
+                    listening = false
+                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    if (text.isNullOrBlank()) {
+                        showBubble("😶 没听清，再说一遍？")
+                        if (continuous) handler.postDelayed({ startListening() }, 600)
+                    } else {
+                        handleUtterance(text)
+                    }
+                }
+                override fun onError(error: Int) {
+                    listening = false
+                    PigNative.setMood(0)
+                    if (continuous && error != SpeechRecognizer.ERROR_CLIENT) {
+                        handler.postDelayed({ startListening() }, 800)
+                    }
+                }
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() { PigNative.setMood(3) }
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() { PigNative.setMood(2) }
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            // Prefer on-device recognition: data stays on the phone when supported
+            if (Build.VERSION.SDK_INT >= 23) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        listening = true
+        PigNative.setMood(3)
+        showBubble("👂 我在听…")
+        recognizer?.startListening(intent)
+    }
+
+    private fun stopListening() {
+        recognizer?.stopListening()
+        listening = false
+    }
+
+    private fun handleUtterance(text: String) {
+        busy = true
+        PigNative.setMood(2)
+        showBubble("🤔 $text")
+        val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
+        val baseUrl = prefs.getString("base_url", "https://api.deepseek.com/v1")!!
+        val apiKey = prefs.getString("api_key", "")!!
+        val model = prefs.getString("model", "deepseek-chat")!!
+        val system = "你是一只可爱的桌面小猪宠物 Pi Pig 🐷，聪明幽默温暖。回答要简短口语化（1-3句），适合语音朗读，不要用列表和Markdown。始终用中文回答。"
+        Thread {
+            val reply = PigNative.chat(baseUrl, apiKey, model, system, text)
+            handler.post {
+                busy = false
+                val isError = reply.startsWith("ERR:")
+                val shown = if (isError) reply.removePrefix("ERR:") else reply
+                showBubble(if (isError) shown else "🐷 $shown")
+                PigNative.setMood(if (isError) 0 else 1)
+                if (!isError) {
+                    tts?.speak(shown, TextToSpeech.QUEUE_FLUSH, null, "reply")
+                }
+                if (continuous) {
+                    // re-arm after speech finishes (rough estimate: 180ms/char)
+                    val delay = if (isError) 1500L else (shown.length * 180L).coerceIn(2000L, 20000L)
+                    handler.postDelayed({ if (continuous && !busy) startListening() }, delay)
+                }
+            }
+        }.start()
+    }
+
+    private fun showBubble(text: String) {
+        bubble.text = text
+        bubble.visibility = View.VISIBLE
+        bubble.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
+        handler.removeCallbacksAndMessages(BUBBLE_TOKEN)
+        handler.postAtTime({ bubble.visibility = View.GONE }, BUBBLE_TOKEN, android.os.SystemClock.uptimeMillis() + 12000)
+    }
+
+    override fun onDestroy() {
+        Choreographer.getInstance().removeFrameCallback(this)
+        recognizer?.destroy()
+        tts?.shutdown()
+        try { wm.removeView(overlay) } catch (_: Exception) {}
+        super.onDestroy()
+    }
+
+    companion object { private val BUBBLE_TOKEN = Object() }
+}

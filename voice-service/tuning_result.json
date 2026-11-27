@@ -1,0 +1,240 @@
+[
+  {
+    "beam": 5,
+    "threads": 4,
+    "vad": false,
+    "load_s": 3.8,
+    "micro_cer_pct": 3.7,
+    "err": 3,
+    "chars": 81,
+    "total_infer_s": 10.111,
+    "rtf": 0.4281,
+    "realtime_x": 2.34,
+    "per_utt": [
+      {
+        "audio_s": 2.81,
+        "infer_s": 2.253,
+        "latency_per_utt": 2.253
+      },
+      {
+        "audio_s": 4.84,
+        "infer_s": 2.368,
+        "latency_per_utt": 2.368
+      },
+      {
+        "audio_s": 8.55,
+        "infer_s": 2.884,
+        "latency_per_utt": 2.884
+      },
+      {
+        "audio_s": 7.42,
+        "infer_s": 2.606,
+        "latency_per_utt": 2.606
+      }
+    ]
+  },
+  {
+    "beam": 5,
+    "threads": 8,
+    "vad": false,
+    "load_s": 2.35,
+    "micro_cer_pct": 3.7,
+    "err": 3,
+    "chars": 81,
+    "total_infer_s": 8.401,
+    "rtf": 0.3557,
+    "realtime_x": 2.81,
+    "per_utt": [
+      {
+        "audio_s": 2.81,
+        "infer_s": 1.73,
+        "latency_per_utt": 1.73
+      },
+      {
+        "audio_s": 4.84,
+        "infer_s": 1.915,
+        "latency_per_utt": 1.915
+      },
+      {
+        "audio_s": 8.55,
+        "infer_s": 2.536,
+        "latency_per_utt": 2.536
+      },
+      {
+        "audio_s": 7.42,
+        "infer_s": 2.219,
+        "latency_per_utt": 2.219
+      }
+    ]
+  },
+  {
+    "beam": 5,
+    "threads": 16,
+    "vad": false,
+    "load_s": 2.58,
+    "micro_cer_pct": 3.7,
+    "err": 3,
+    "chars": 81,
+    "total_infer_s": 9.186,
+    "rtf": 0.3889,
+    "realtime_x": 2.57,
+    "per_utt": [
+      {
+        "audio_s": 2.81,
+        "infer_s": 1.783,
+        "latency_per_utt": 1.783
+      },
+      {
+        "audio_s": 4.84,
+        "infer_s": 2.123,
+        "latency_per_utt": 2.123
+      },
+      {
+        "audio_s": 8.55,
+        "infer_s": 2.834,
+        "latency_per_utt": 2.834
+      },
+      {
+        "audio_s": 7.42,
+        "infer_s": 2.446,
+        "latency_per_utt": 2.446
+      }
+    ]
+  },
+  {
+    "beam": 1,
+    "threads": 4,
+    "vad": false,
+    "load_s": 2.35,
+    "micro_cer_pct": 3.7,
+    "err": 3,
+    "chars": 81,
+    "total_infer_s": 9.812,
+    "rtf": 0.4154,
+    "realtime_x": 2.41,
+    "per_utt": [
+      {
+        "audio_s": 2.81,
+        "infer_s": 2.171,
+        "latency_per_utt": 2.171
+      },
+      {
+        "audio_s": 4.84,
+        "infer_s": 2.344,
+        "latency_per_utt": 2.344
+      },
+      {
+        "audio_s": 8.55,
+        "infer_s": 2.75,
+        "latency_per_utt": 2.75
+      },
+      {
+        "audio_s": 7.42,
+        "infer_s": 2.548,
+        "latency_per_utt": 2.548
+      }
+    ]
+  },
+  {
+    "beam": 1,
+    "threads": 8,
+    "vad": false,
+    "load_s": 2.33,
+    "micro_cer_pct": 3.7,
+    "err": 3,
+    "chars": 81,
+    "total_infer_s": 7.745,
+    "rtf": 0.3279,
+    "realtime_x": 3.05,
+    "per_utt": [
+      {
+        "audio_s": 2.81,
+        "infer_s": 1.691,
+        "latency_per_utt": 1.691
+      },
+      {
+        "audio_s": 4.84,
+        "infer_s": 1.84,
+        "latency_per_utt": 1.84
+      },
+      {
+        "audio_s": 8.55,
+        "infer_s": 2.196,
+        "latency_per_utt": 2.196
+      },
+      {
+        "audio_s": 7.42,
+        "infer_s": 2.017,
+        "latency_per_utt": 2.017
+      }
+    ]
+  },
+  {
+    "beam": 1,
+    "threads": 16,
+    "vad": false,
+    "load_s": 2.5,
+    "micro_cer_pct": 3.7,
+    "err": 3,
+    "chars": 81,
+    "total_infer_s": 8.058,
+    "rtf": 0.3412,
+    "realtime_x": 2.93,
+    "per_utt": [
+      {
+        "audio_s": 2.81,
+        "infer_s": 1.677,
+        "latency_per_utt": 1.677
+      },
+      {
+        "audio_s": 4.84,
+        "infer_s": 1.909,
+        "latency_per_utt": 1.909
+      },
+      {
+        "audio_s": 8.55,
+        "infer_s": 2.339,
+        "latency_per_utt": 2.339
+      },
+      {
+        "audio_s": 7.42,
+        "infer_s": 2.134,
+        "latency_per_utt": 2.134
+      }
+    ]
+  },
+  {
+    "beam": 1,
+    "threads": 8,
+    "vad": true,
+    "load_s": 2.34,
+    "micro_cer_pct": 3.7,
+    "err": 3,
+    "chars": 81,
+    "total_infer_s": 7.964,
+    "rtf": 0.3372,
+    "realtime_x": 2.97,
+    "per_utt": [
+      {
+        "audio_s": 2.81,
+        "infer_s": 1.963,
+        "latency_per_utt": 1.963
+      },
+      {
+        "audio_s": 4.84,
+        "infer_s": 1.836,
+        "latency_per_utt": 1.836
+      },
+      {
+        "audio_s": 8.55,
+        "infer_s": 2.182,
+        "latency_per_utt": 2.182
+      },
+      {
+        "audio_s": 7.42,
+        "infer_s": 1.983,
+        "latency_per_utt": 1.983
+      }
+    ]
+  }
+]

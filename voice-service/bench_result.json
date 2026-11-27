@@ -1,0 +1,137 @@
+{
+  "host": {
+    "python": "3.13.3",
+    "cpu": "AMD64 Family 25 Model 117 Stepping 2, AuthenticAMD",
+    "machine": "AMD64",
+    "time": "2026-11-16 22:57:00"
+  },
+  "tts": {
+    "load_s": 1.01,
+    "avg_rtf": 0.0832,
+    "realtime_factor": 12.0,
+    "runs": [
+      {
+        "text": "你好呀，我是小猪。",
+        "chars": 9,
+        "audio_s": 1.85,
+        "synth_s": 0.337,
+        "rtf": 0.1827,
+        "wav": "C:\\WoS_AI\\pi-agent\\voice-service\\bench_out\\tts_0.wav"
+      },
+      {
+        "text": "今天天气真不错，我们一起去公园玩吧。",
+        "chars": 18,
+        "audio_s": 3.61,
+        "synth_s": 0.195,
+        "rtf": 0.054,
+        "wav": "C:\\WoS_AI\\pi-agent\\voice-service\\bench_out\\tts_1.wav"
+      },
+      {
+        "text": "兵马俑在陕西西安，是两千多年前秦始皇的地下军队，一共有八千多件呢。",
+        "chars": 33,
+        "audio_s": 5.98,
+        "synth_s": 0.291,
+        "rtf": 0.0487,
+        "wav": "C:\\WoS_AI\\pi-agent\\voice-service\\bench_out\\tts_2.wav"
+      },
+      {
+        "text": "你可以右键点我，选语音输入，然后对我说话，我就能听懂啦。",
+        "chars": 28,
+        "audio_s": 5.06,
+        "synth_s": 0.239,
+        "rtf": 0.0473,
+        "wav": "C:\\WoS_AI\\pi-agent\\voice-service\\bench_out\\tts_3.wav"
+      }
+    ]
+  },
+  "asr": {
+    "base": {
+      "load_s": 2.59,
+      "avg_rtf": 0.2619,
+      "realtime_factor": 3.8,
+      "avg_cer_pct": 23.57,
+      "runs": [
+        {
+          "wav": "tts_0.wav",
+          "audio_s": 1.85,
+          "infer_s": 0.853,
+          "rtf": 0.4623,
+          "cer": 0.1429,
+          "ref": "你好呀，我是小猪。",
+          "hyp": "你好呀,我是小珠。"
+        },
+        {
+          "wav": "tts_1.wav",
+          "audio_s": 3.61,
+          "infer_s": 0.834,
+          "rtf": 0.2309,
+          "cer": 0.0,
+          "ref": "今天天气真不错，我们一起去公园玩吧。",
+          "hyp": "今天天气真不错,我们一起去公园玩吧。"
+        },
+        {
+          "wav": "tts_2.wav",
+          "audio_s": 5.98,
+          "infer_s": 1.03,
+          "rtf": 0.1723,
+          "cer": 0.6333,
+          "ref": "兵马俑在陕西西安，是两千多年前秦始皇的地下军队，一共有八千多件呢。",
+          "hyp": "冰马 泳在闪西西暗时2000多年前请石黄的地下军队供有8000多件了。"
+        },
+        {
+          "wav": "tts_3.wav",
+          "audio_s": 5.06,
+          "infer_s": 0.921,
+          "rtf": 0.1819,
+          "cer": 0.1667,
+          "ref": "你可以右键点我，选语音输入，然后对我说话，我就能听懂啦。",
+          "hyp": "你可以右尖点,我血雨音输入然后对我说话我就能听懂了。"
+        }
+      ]
+    },
+    "small": {
+      "load_s": 2.19,
+      "avg_rtf": 0.7502,
+      "realtime_factor": 1.3,
+      "avg_cer_pct": 7.71,
+      "runs": [
+        {
+          "wav": "tts_0.wav",
+          "audio_s": 1.85,
+          "infer_s": 2.266,
+          "rtf": 1.2277,
+          "cer": 0.0,
+          "ref": "你好呀，我是小猪。",
+          "hyp": "你好呀 我是小猪。"
+        },
+        {
+          "wav": "tts_1.wav",
+          "audio_s": 3.61,
+          "infer_s": 2.508,
+          "rtf": 0.6947,
+          "cer": 0.0,
+          "ref": "今天天气真不错，我们一起去公园玩吧。",
+          "hyp": "今天天气真不错, 我们一起去公园玩吧。"
+        },
+        {
+          "wav": "tts_2.wav",
+          "audio_s": 5.98,
+          "infer_s": 3.18,
+          "rtf": 0.5319,
+          "cer": 0.2667,
+          "ref": "兵马俑在陕西西安，是两千多年前秦始皇的地下军队，一共有八千多件呢。",
+          "hyp": "兵马涌在陕西西岸是两千多年前请使皇的帝下军对一共有霸千多剑呢。"
+        },
+        {
+          "wav": "tts_3.wav",
+          "audio_s": 5.06,
+          "infer_s": 2.767,
+          "rtf": 0.5467,
+          "cer": 0.0417,
+          "ref": "你可以右键点我，选语音输入，然后对我说话，我就能听懂啦。",
+          "hyp": "你可以右肩点,我选语音输入然后对我说话我就能听懂啦。"
+        }
+      ]
+    }
+  }
+}

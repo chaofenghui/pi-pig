@@ -1,0 +1,25 @@
+# Build artifacts
+/target/
+/android/target/
+/android/build/
+/dist/
+/core/target/
+
+# Python venv / caches / logs / downloaded models
+/voice-service/.venv/
+/voice-service/models/
+/voice-service/bench_out_sapi/
+__pycache__/
+*.log
+
+# Signing keys — never commit
+*.keystore
+*.jks
+
+# Tooling trash / screenshots
+.edit_trash/
+shot1.png
+
+# OS noise
+Thumbs.db
+Desktop.ini
