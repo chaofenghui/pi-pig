@@ -51,6 +51,8 @@ class PigService : Service(), Choreographer.FrameCallback {
     private var screenH = 2400
     private var frameBuf: ByteBuffer? = null
     private var bitmap: android.graphics.Bitmap? = null
+    // short rolling context for the on-device model (role to content)
+    private val history = ArrayDeque<Pair<String, String>>()
 
     // drag state
     private var downX = 0f
@@ -79,6 +81,9 @@ class PigService : Service(), Choreographer.FrameCallback {
         tts = TextToSpeech(this) { status ->
             if (status == TextToSpeech.SUCCESS) tts?.language = java.util.Locale.CHINESE
         }
+
+        // On-device brain (GenieX / Hexagon NPU). Downloads once, then offline.
+        LocalBrain.start(this)
 
         Choreographer.getInstance().postFrameCallback(this)
         handler.postDelayed({ showBubble("👋 点我说话，双击持续对话") }, 1200)
@@ -165,7 +170,12 @@ class PigService : Service(), Choreographer.FrameCallback {
                         showBubble(if (continuous) "🎧 持续对话开 — 直接说话" else "🔇 持续对话关")
                         if (continuous && !listening && !busy) startListening()
                     } else {
-                        if (listening) stopListening() else startListening()
+                        val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
+                        val hasCloud = prefs.getString("api_key", "")!!.isNotEmpty()
+                        if (!LocalBrain.ready && !hasCloud) {
+                            // nothing to think with yet — show model status instead
+                            showBubble(LocalBrain.statusLine().ifEmpty { "⏳ 端侧大脑启动中…" })
+                        } else if (listening) stopListening() else startListening()
                     }
                     lastTap = now
                 }
@@ -260,9 +270,23 @@ class PigService : Service(), Choreographer.FrameCallback {
         val baseUrl = prefs.getString("base_url", "https://api.deepseek.com/v1")!!
         val apiKey = prefs.getString("api_key", "")!!
         val model = prefs.getString("model", "deepseek-chat")!!
-        val system = "你是一只可爱的桌面小猪宠物 Pi Pig 🐷，聪明幽默温暖。回答要简短口语化（1-3句），适合语音朗读，不要用列表和Markdown。始终用中文回答。"
+        val system = "你是一只可爱的桌面小猪宠物 Pi Pig 🐷，聪明幽默温暖。回答要简短口语化（1-3句），适合语音朗读，不要用列表和Markdown。始终用中文回答。" +
+            if (LocalBrain.ready) " /no_think" else ""
+        val useLocal = LocalBrain.ready
         Thread {
-            val reply = PigNative.chat(baseUrl, apiKey, model, system, text)
+            val reply = if (useLocal) {
+                val r = LocalBrain.chat(system, history.toList(), text)
+                if (!r.startsWith("ERR:")) {
+                    history.addLast("user" to text)
+                    history.addLast("assistant" to r)
+                    while (history.size > 8) history.removeFirst()
+                }
+                r
+            } else if (apiKey.isNotEmpty()) {
+                PigNative.chat(baseUrl, apiKey, model, system, text)
+            } else {
+                "ERR:" + LocalBrain.statusLine().ifEmpty { "端侧大脑启动中，稍等一下再点我" }
+            }
             handler.post {
                 busy = false
                 val isError = reply.startsWith("ERR:")
@@ -293,6 +317,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         Choreographer.getInstance().removeFrameCallback(this)
         recognizer?.destroy()
         tts?.shutdown()
+        LocalBrain.shutdown()
         try { wm.removeView(overlay) } catch (_: Exception) {}
         super.onDestroy()
     }

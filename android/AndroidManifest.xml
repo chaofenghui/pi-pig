@@ -13,7 +13,13 @@
     <application
         android:label="Pi Pig"
         android:icon="@android:drawable/ic_menu_compass"
+        android:extractNativeLibs="true"
         android:allowBackup="true">
+
+        <!-- GenieX reaches the Hexagon NPU / Adreno GPU through these vendor libs -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+        <uses-native-library android:name="libadsprpc.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
 
         <activity
             android:name=".MainActivity"

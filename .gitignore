@@ -20,6 +20,9 @@ __pycache__/
 .edit_trash/
 shot1.png
 
+# Third-party SDK binaries (GenieX AAR + deps) — re-downloadable from Maven Central
+/tools/geniex/
+
 # OS noise
 Thumbs.db
 Desktop.ini

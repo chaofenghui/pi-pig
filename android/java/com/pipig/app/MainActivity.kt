@@ -32,9 +32,15 @@ class MainActivity : Activity() {
             textSize = 22f
         })
         root.addView(TextView(this).apply {
-            text = "小猪会在桌面上跑来跑去。点它一下说话，再点一下停止；双击切换持续对话。回复自动朗读。"
+            text = "小猪会在桌面上跑来跑去。点它一下说话，再点一下停止；双击切换持续对话。回复自动朗读。\n默认用骁龙 NPU 端侧模型（Qwen3-0.6B），首次联网下载约 500MB，之后完全离线。不填 API Key 也能用。"
             textSize = 14f
         })
+
+        val mirror = android.widget.CheckBox(this).apply {
+            text = "从国内镜像（ModelScope）下载模型"
+            isChecked = prefs.getString("model_source", "hf") == "ms"
+        }
+        root.addView(mirror)
 
         fun field(label: String, key: String, default: String, password: Boolean = false): EditText {
             root.addView(TextView(this).apply { text = label; textSize = 13f; setPadding(0, pad / 2, 0, 0) })
@@ -44,9 +50,9 @@ class MainActivity : Activity() {
                 root.addView(this)
             }
         }
-        val url = field("Base URL（OpenAI 兼容接口）", "base_url", "https://api.deepseek.com/v1")
-        val key = field("API Key", "api_key", "", password = true)
-        val model = field("模型", "model", "deepseek-chat")
+        val url = field("Base URL（可选：云端备用接口）", "base_url", "https://api.deepseek.com/v1")
+        val key = field("API Key（可选：不填则纯端侧）", "api_key", "", password = true)
+        val model = field("云端模型（可选）", "model", "deepseek-chat")
 
         root.addView(Button(this).apply {
             text = "保存并启动小猪"
@@ -55,6 +61,7 @@ class MainActivity : Activity() {
                     .putString("base_url", url.text.toString().trim())
                     .putString("api_key", key.text.toString().trim())
                     .putString("model", model.text.toString().trim())
+                    .putString("model_source", if (mirror.isChecked) "ms" else "hf")
                     .apply()
                 if (!Settings.canDrawOverlays(this@MainActivity)) {
                     Toast.makeText(this@MainActivity, "请允许「显示在其他应用上层」，小猪才能出现在桌面", Toast.LENGTH_LONG).show()
@@ -62,14 +69,15 @@ class MainActivity : Activity() {
                     return@setOnClickListener
                 }
                 requestPermissions(arrayOf(android.Manifest.permission.RECORD_AUDIO), 1)
+                prefs.edit().putBoolean("setup_done", true).apply()
                 startPig()
                 finish()
             }
         })
         setContentView(root)
 
-        // Already configured + permission granted → straight to the pig
-        if (prefs.getString("api_key", "")!!.isNotEmpty() && Settings.canDrawOverlays(this)) {
+        // Permission granted → straight to the pig (on-device brain needs no key)
+        if (prefs.getBoolean("setup_done", false) && Settings.canDrawOverlays(this)) {
             startPig()
             finish()
         }

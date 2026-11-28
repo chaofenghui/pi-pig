@@ -18,21 +18,31 @@ $So = "$Root\target\aarch64-linux-android\release\libpi_pig_android.so"
 if (-not (Test-Path $So)) { throw "missing $So — run cargo build --release --target aarch64-linux-android first" }
 
 Write-Host "[2/7] kotlinc" -ForegroundColor Cyan
-& "$Kotlinc\bin\kotlinc.bat" "$Root\java\com\pipig\app\PigNative.kt" "$Root\java\com\pipig\app\MainActivity.kt" "$Root\java\com\pipig\app\PigService.kt" `
-    -classpath "$Platform;$Kotlinc\lib\kotlin-stdlib.jar" -no-stdlib -d "$Out\classes" -jvm-target 17 -nowarn
+$GenieX = "$Repo\tools\geniex"
+$GxJar = "$GenieX\aar\classes.jar"
+$CoroutinesCore = "$GenieX\kotlinx-coroutines-core-jvm-1.8.1.jar"
+$CoroutinesAndroid = "$GenieX\kotlinx-coroutines-android-1.8.1.jar"
+$StdlibNew = "$GenieX\kotlin-stdlib-2.0.21.jar"
+$Annotations = "$GenieX\annotations-24.0.1.jar"
+foreach ($j in @($GxJar, $CoroutinesCore, $CoroutinesAndroid, $StdlibNew, $Annotations)) {
+    if (-not (Test-Path $j)) { throw "missing $j — download GenieX AAR + deps into tools\geniex first" }
+}
+$env:JAVA_OPTS = "-Xmx1g -Dfile.encoding=UTF-8"
+& "$Kotlinc\bin\kotlinc.bat" "$Root\java\com\pipig\app\PigNative.kt" "$Root\java\com\pipig\app\LocalBrain.kt" "$Root\java\com\pipig\app\MainActivity.kt" "$Root\java\com\pipig\app\PigService.kt" `
+    -classpath "$Platform;$Kotlinc\lib\kotlin-stdlib.jar;$GxJar;$CoroutinesCore;$CoroutinesAndroid;$Annotations" -no-stdlib -d "$Out\classes" -jvm-target 17 -nowarn
 if ($LASTEXITCODE -ne 0) { throw "kotlinc failed" }
 
 Write-Host "[3/7] d8 (dex)" -ForegroundColor Cyan
 $ClassFiles = Get-ChildItem "$Out\classes" -Recurse -Filter *.class | ForEach-Object { $_.FullName }
-$KotlinStdlib = "$Kotlinc\lib\kotlin-stdlib.jar"
-& "$BT\d8.bat" --release --lib $Platform --output "$Out\apk" $ClassFiles $KotlinStdlib
+$KotlinStdlib = $StdlibNew
+& "$BT\d8.bat" --release --lib $Platform --min-api 27 --output "$Out\apk" $ClassFiles $KotlinStdlib $GxJar $CoroutinesCore $CoroutinesAndroid
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Write-Host "[4/7] aapt2 compile+link" -ForegroundColor Cyan
 $Manifest = "$Root\AndroidManifest.xml"
 & "$BT\aapt2.exe" link -o "$Out\apk\base.apk" -I $Platform --manifest $Manifest `
-    -A "$Root\assets" --auto-add-overlay --min-sdk-version 26 --target-sdk-version 34 `
-    --version-code 1 --version-name 0.1.0
+    -A "$Root\assets" --auto-add-overlay --min-sdk-version 27 --target-sdk-version 34 `
+    --version-code 2 --version-name 0.2.0
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[5/7] package dex + native lib" -ForegroundColor Cyan
@@ -44,7 +54,13 @@ function Add-Entry($zip, $file, $entryName) {
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file, $entryName) | Out-Null
 }
 Add-Entry $Zip "$Out\apk\classes.dex" "classes.dex"
+# d8 may emit multiple dex files once GenieX + coroutines are included
+Get-ChildItem "$Out\apk" -Filter "classes*.dex" | ForEach-Object { Add-Entry $Zip $_.FullName $_.Name }
 Add-Entry $Zip $So "lib/arm64-v8a/libpi_pig_android.so"
+# GenieX native runtime (QNN HTP v79/v81 skels included → SM8850 supported)
+Get-ChildItem "$GenieX\aar\jni\arm64-v8a" -Filter *.so | ForEach-Object {
+    Add-Entry $Zip $_.FullName "lib/arm64-v8a/$($_.Name)"
+}
 $Zip.Dispose()
 
 Write-Host "[6/7] zipalign" -ForegroundColor Cyan
