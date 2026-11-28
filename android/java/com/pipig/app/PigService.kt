@@ -53,6 +53,17 @@ class PigService : Service(), Choreographer.FrameCallback {
     private var bitmap: android.graphics.Bitmap? = null
     // short rolling context for the on-device model (role to content)
     private val history = ArrayDeque<Pair<String, String>>()
+    // MagicVoice never fires ERROR_SPEECH_TIMEOUT on silence — watchdog it ourselves
+    private var speechStarted = false
+    private val listenWatchdog = Runnable {
+        if (listening) {
+            android.util.Log.i("PiPig", "watchdog: no speech, cancelling")
+            recognizer?.cancel()
+            listening = false
+            PigNative.setMood(0)
+            showBubble("😶 没听到声音，再点我说话")
+        }
+    }
 
     // drag state
     private var downX = 0f
@@ -82,7 +93,9 @@ class PigService : Service(), Choreographer.FrameCallback {
             if (status == TextToSpeech.SUCCESS) tts?.language = java.util.Locale.CHINESE
         }
 
-        // On-device brain (GenieX / Hexagon NPU). Downloads once, then offline.
+        // On-device brains (GenieX / Hexagon NPU). Download once, then offline.
+        // AudioBrain (Gemma) hears speech directly; LocalBrain (Qwen) is text fallback.
+        AudioBrain.start(this)
         LocalBrain.start(this)
 
         Choreographer.getInstance().postFrameCallback(this)
@@ -172,11 +185,12 @@ class PigService : Service(), Choreographer.FrameCallback {
                     } else {
                         val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
                         val hasCloud = prefs.getString("api_key", "")!!.isNotEmpty()
-                        if (!LocalBrain.ready && !hasCloud) {
-                            // nothing to think with yet — show model status instead
-                            showBubble(LocalBrain.statusLine().ifEmpty { "⏳ 端侧大脑启动中…" })
+                        if (!AudioBrain.ready && !LocalBrain.ready && !hasCloud) {
+                            val st = AudioBrain.statusLine().ifEmpty { LocalBrain.statusLine() }
+                            showBubble(st.ifEmpty { "⏳ 端侧大脑启动中…" })
                         } else if (listening) stopListening() else startListening()
                     }
+                    android.util.Log.i("PiPig", "tap: listening=$listening busy=$busy continuous=$continuous brain=${LocalBrain.state}")
                     lastTap = now
                 }
             }
@@ -210,56 +224,150 @@ class PigService : Service(), Choreographer.FrameCallback {
     }
 
     // ── voice ──
+    // Primary path: record PCM ourselves → Gemma audio model on NPU hears it.
+    // MagicVoice's RecognitionService records but never returns results to
+    // third-party apps, so we bypass it entirely when AudioBrain is ready.
+    private var mic: MicRecorder? = null
+
     private fun startListening() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            showBubble("⚠️ 本机没有语音识别服务")
+        if (listening || busy) return
+        if (AudioBrain.ready) {
+            startMicListening()
             return
         }
-        recognizer?.destroy()
-        recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-            setRecognitionListener(object : RecognitionListener {
-                override fun onResults(results: Bundle?) {
-                    listening = false
-                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    if (text.isNullOrBlank()) {
-                        showBubble("😶 没听清，再说一遍？")
-                        if (continuous) handler.postDelayed({ startListening() }, 600)
-                    } else {
-                        handleUtterance(text)
-                    }
-                }
-                override fun onError(error: Int) {
-                    listening = false
-                    PigNative.setMood(0)
-                    if (continuous && error != SpeechRecognizer.ERROR_CLIENT) {
-                        handler.postDelayed({ startListening() }, 800)
-                    }
-                }
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() { PigNative.setMood(3) }
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() { PigNative.setMood(2) }
-                override fun onPartialResults(partialResults: Bundle?) {}
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-        }
+        // fallback: system recognizer (works on non-MagicOS devices)
+        val r = ensureRecognizer() ?: return
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-            // Prefer on-device recognition: data stays on the phone when supported
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             if (Build.VERSION.SDK_INT >= 23) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
         }
         listening = true
+        speechStarted = false
         PigNative.setMood(3)
         showBubble("👂 我在听…")
-        recognizer?.startListening(intent)
+        handler.removeCallbacks(listenWatchdog)
+        handler.postDelayed(listenWatchdog, 8000)
+        r.startListening(intent)
+    }
+
+    private fun startMicListening() {
+        listening = true
+        PigNative.setMood(3)
+        showBubble("👂 我在听…说完停一下")
+        val wav = java.io.File(cacheDir, "utterance.wav")
+        val m = MicRecorder(wav)
+        mic = m
+        m.start { file ->
+            handler.post {
+                listening = false
+                mic = null
+                if (file == null) {
+                    PigNative.setMood(0)
+                    showBubble("😶 没听到声音，再点我说话")
+                    if (continuous) handler.postDelayed({ startListening() }, 800)
+                } else {
+                    handleAudio(file)
+                }
+            }
+        }
+    }
+
+    private fun handleAudio(wav: java.io.File) {
+        busy = true
+        PigNative.setMood(2)
+        showBubble("🤔 让我想想…")
+        val system = "你是一只可爱的桌面小猪宠物 Pi Pig 🐷，聪明幽默温暖。回答要简短口语化（1-3句），适合语音朗读，不要用列表和Markdown。始终用中文回答。"
+        Thread {
+            val reply = AudioBrain.hear(wav.absolutePath, system)
+            handler.post {
+                busy = false
+                val isError = reply.startsWith("ERR:")
+                val shown = if (isError) reply.removePrefix("ERR:") else reply
+                showBubble(if (isError) shown else "🐷 $shown")
+                PigNative.setMood(if (isError) 0 else 1)
+                if (!isError) tts?.speak(shown, TextToSpeech.QUEUE_FLUSH, null, "reply")
+                if (continuous) {
+                    val delay = if (isError) 1500L else (shown.length * 180L).coerceIn(2000L, 20000L)
+                    handler.postDelayed({ if (continuous && !busy) startListening() }, delay)
+                }
+            }
+        }.start()
     }
 
     private fun stopListening() {
-        recognizer?.stopListening()
+        handler.removeCallbacks(listenWatchdog)
+        mic?.stop()
+        recognizer?.cancel()
         listening = false
+        PigNative.setMood(0)
+    }
+
+    // ── fallback system recognizer (non-MagicOS) ──
+    private var recognizerBroken = false
+
+    private fun ensureRecognizer(): SpeechRecognizer? {
+        recognizer?.let { return it }
+        if (recognizerBroken) return null
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showBubble("⚠️ 本机没有语音识别服务")
+            recognizerBroken = true
+            return null
+        }
+        val r = if (Build.VERSION.SDK_INT >= 33 && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)) {
+            SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+        } else {
+            SpeechRecognizer.createSpeechRecognizer(this)
+        }
+        r.setRecognitionListener(object : RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                handler.removeCallbacks(listenWatchdog)
+                listening = false
+                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                android.util.Log.i("PiPig", "onResults: $text")
+                if (text.isNullOrBlank()) {
+                    showBubble("😶 没听清，再说一遍？")
+                    if (continuous) handler.postDelayed({ startListening() }, 600)
+                } else {
+                    handleUtterance(text)
+                }
+            }
+            override fun onError(error: Int) {
+                handler.removeCallbacks(listenWatchdog)
+                listening = false
+                PigNative.setMood(0)
+                android.util.Log.i("PiPig", "onError: $error")
+                val msg = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "😶 没听清，再点我试试"
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "⚠️ 语音识别需要网络（系统识别服务）"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "⚠️ 没有麦克风权限"
+                    SpeechRecognizer.ERROR_CLIENT -> null // normal cancel
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "⏳ 识别服务忙，稍后再点我"
+                    else -> "⚠️ 语音识别出错($error)，再点我试试"
+                }
+                if (msg != null) showBubble(msg)
+                if (continuous && error != SpeechRecognizer.ERROR_CLIENT) {
+                    handler.postDelayed({ startListening() }, 1500)
+                }
+            }
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {
+                speechStarted = true
+                // speech detected — give it more time to finish
+                handler.removeCallbacks(listenWatchdog)
+                handler.postDelayed(listenWatchdog, 20000)
+                PigNative.setMood(3)
+            }
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() { PigNative.setMood(2) }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        recognizer = r
+        return r
     }
 
     private fun handleUtterance(text: String) {
@@ -315,8 +423,10 @@ class PigService : Service(), Choreographer.FrameCallback {
 
     override fun onDestroy() {
         Choreographer.getInstance().removeFrameCallback(this)
+        mic?.stop()
         recognizer?.destroy()
         tts?.shutdown()
+        AudioBrain.shutdown()
         LocalBrain.shutdown()
         try { wm.removeView(overlay) } catch (_: Exception) {}
         super.onDestroy()

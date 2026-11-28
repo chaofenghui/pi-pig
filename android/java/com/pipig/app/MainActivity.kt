@@ -38,7 +38,9 @@ class MainActivity : Activity() {
 
         val mirror = android.widget.CheckBox(this).apply {
             text = "从国内镜像（ModelScope）下载模型"
-            isChecked = prefs.getString("model_source", "hf") == "ms"
+            // Default ON in China locale — HuggingFace is unreachable there
+            val zh = java.util.Locale.getDefault().language == "zh"
+            isChecked = prefs.getString("model_source", if (zh) "ms" else "hf") == "ms"
         }
         root.addView(mirror)
 
@@ -76,8 +78,10 @@ class MainActivity : Activity() {
         })
         setContentView(root)
 
-        // Permission granted → straight to the pig (on-device brain needs no key)
-        if (prefs.getBoolean("setup_done", false) && Settings.canDrawOverlays(this)) {
+        // Permission granted → straight to the pig (on-device brain needs no key).
+        // Pass force_settings=true (adb or long-press shortcut) to always show settings.
+        if (!intent.getBooleanExtra("force_settings", false) &&
+            prefs.getBoolean("setup_done", false) && Settings.canDrawOverlays(this)) {
             startPig()
             finish()
         }

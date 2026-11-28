@@ -22,13 +22,13 @@ $GenieX = "$Repo\tools\geniex"
 $GxJar = "$GenieX\aar\classes.jar"
 $CoroutinesCore = "$GenieX\kotlinx-coroutines-core-jvm-1.8.1.jar"
 $CoroutinesAndroid = "$GenieX\kotlinx-coroutines-android-1.8.1.jar"
-$StdlibNew = "$GenieX\kotlin-stdlib-2.0.21.jar"
+$StdlibNew = "$GenieX\kotlin-stdlib-2.2.20.jar"
 $Annotations = "$GenieX\annotations-24.0.1.jar"
 foreach ($j in @($GxJar, $CoroutinesCore, $CoroutinesAndroid, $StdlibNew, $Annotations)) {
     if (-not (Test-Path $j)) { throw "missing $j — download GenieX AAR + deps into tools\geniex first" }
 }
 $env:JAVA_OPTS = "-Xmx1g -Dfile.encoding=UTF-8"
-& "$Kotlinc\bin\kotlinc.bat" "$Root\java\com\pipig\app\PigNative.kt" "$Root\java\com\pipig\app\LocalBrain.kt" "$Root\java\com\pipig\app\MainActivity.kt" "$Root\java\com\pipig\app\PigService.kt" `
+& "$Kotlinc\bin\kotlinc.bat" "$Root\java\com\pipig\app\PigNative.kt" "$Root\java\com\pipig\app\LocalBrain.kt" "$Root\java\com\pipig\app\AudioBrain.kt" "$Root\java\com\pipig\app\MicRecorder.kt" "$Root\java\com\pipig\app\MainActivity.kt" "$Root\java\com\pipig\app\PigService.kt" `
     -classpath "$Platform;$Kotlinc\lib\kotlin-stdlib.jar;$GxJar;$CoroutinesCore;$CoroutinesAndroid;$Annotations" -no-stdlib -d "$Out\classes" -jvm-target 17 -nowarn
 if ($LASTEXITCODE -ne 0) { throw "kotlinc failed" }
 
@@ -49,6 +49,17 @@ Write-Host "[5/7] package dex + native lib" -ForegroundColor Cyan
 # aapt2 produced resources+manifest; add classes.dex and lib/arm64-v8a/*.so via zip
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $Zip = [System.IO.Compression.ZipFile]::Open("$Out\apk\base.apk", "Update")
+# aapt2 on Windows writes asset entries with backslashes (assets\frames\idle.png)
+# which Android's AssetManager cannot open — normalize every entry to forward slashes
+$bad = $Zip.Entries | Where-Object { $_.FullName.Contains("\") }
+foreach ($e in @($bad)) {
+    $fixed = $e.FullName.Replace("\", "/")
+    $tmp = Join-Path $env:TEMP ("asset_" + [guid]::NewGuid().ToString("N"))
+    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $tmp, $true)
+    $e.Delete()
+    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Zip, $tmp, $fixed) | Out-Null
+    Remove-Item $tmp -Force
+}
 function Add-Entry($zip, $file, $entryName) {
     $old = $zip.GetEntry($entryName); if ($old) { $old.Delete() }
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file, $entryName) | Out-Null

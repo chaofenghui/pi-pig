@@ -19,6 +19,7 @@ __pycache__/
 # Tooling trash / screenshots
 .edit_trash/
 shot1.png
+/tools/*.png
 
 # Third-party SDK binaries (GenieX AAR + deps) — re-downloadable from Maven Central
 /tools/geniex/

@@ -61,7 +61,8 @@ object LocalBrain {
         state = "loading"; detail = ""
         val app = ctx.applicationContext
         val prefs = app.getSharedPreferences("pipig", Context.MODE_PRIVATE)
-        val hub = if (prefs.getString("model_source", "hf") == "ms") HubSource.MODELSCOPE else HubSource.HUGGINGFACE
+        val zh = java.util.Locale.getDefault().language == "zh"
+        val hub = if (prefs.getString("model_source", if (zh) "ms" else "hf") == "ms") HubSource.MODELSCOPE else HubSource.HUGGINGFACE
         scope.launch {
             try {
                 GenieXSdk.getInstance().init(app)
