@@ -40,9 +40,21 @@ if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Write-Host "[4/7] aapt2 compile+link" -ForegroundColor Cyan
 $Manifest = "$Root\AndroidManifest.xml"
+# compile mipmap resources (launcher icon)
+$ResDir = "$Root\res"
+$CompiledRes = "$Out\res"
+New-Item -ItemType Directory -Force -Path $CompiledRes | Out-Null
+if (Test-Path $ResDir) {
+    Get-ChildItem $ResDir -Recurse -Filter *.png | ForEach-Object {
+        & "$BT\aapt2.exe" compile $_.FullName -o $CompiledRes
+        if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed: $($_.Name)" }
+    }
+}
+$ResFlags = @()
+Get-ChildItem $CompiledRes -Filter *.flat | ForEach-Object { $ResFlags += @("-R", $_.FullName) }
 & "$BT\aapt2.exe" link -o "$Out\apk\base.apk" -I $Platform --manifest $Manifest `
     -A "$Root\assets" --auto-add-overlay --min-sdk-version 27 --target-sdk-version 34 `
-    --version-code 2 --version-name 0.2.0
+    --version-code 3 --version-name 0.3.0 @ResFlags
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[5/7] package dex + native lib" -ForegroundColor Cyan

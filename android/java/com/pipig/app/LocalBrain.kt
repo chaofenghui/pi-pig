@@ -32,7 +32,7 @@ import kotlinx.coroutines.runBlocking
  */
 object LocalBrain {
     private const val TAG = "PiPigBrain"
-    const val MODEL = "unsloth/Qwen3-0.6B-GGUF"
+    const val MODEL = "unsloth/Qwen3-1.7B-GGUF"
     private const val PRECISION = "Q4_0"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)

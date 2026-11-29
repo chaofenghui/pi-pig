@@ -52,6 +52,11 @@ class PigService : Service(), Choreographer.FrameCallback {
     private var frameBuf: ByteBuffer? = null
     private var bitmap: android.graphics.Bitmap? = null
     private var bitmapBound = false  // setImageBitmap only once, then invalidate()
+    // double-buffer: render into the back bitmap while the front one is on screen
+    private var backBitmap: android.graphics.Bitmap? = null
+    private var lastWindowX = Int.MIN_VALUE
+    private var lastWindowY = Int.MIN_VALUE
+    private var lastWindowUpdate = 0L
     private var bubbleHeadroom = 300
     // short rolling context for the on-device model (role to content)
     private val history = ArrayDeque<Pair<String, String>>()
@@ -219,20 +224,17 @@ class PigService : Service(), Choreographer.FrameCallback {
         val w = PigNative.pigW()
         val h = PigNative.pigH()
         if (rgba.isNotEmpty() && w > 0 && h > 0) {
-            val bmp = bitmap?.takeIf { it.width == w && it.height == h }
-                ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also { bitmap = it; bitmapBound = false }
+            // Double-buffer: write pixels into the BACK bitmap, then swap.
+            // The ImageView always holds a complete, immutable-at-display frame
+            // — no torn reads, no flicker from copyPixelsFromBuffer on the live bitmap.
+            val back = backBitmap?.takeIf { it.width == w && it.height == h }
+                ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also { backBitmap = it }
             val buf = frameBuf?.takeIf { it.capacity() == rgba.size } ?: ByteBuffer.allocate(rgba.size).also { frameBuf = it }
             buf.clear(); buf.put(rgba); buf.rewind()
-            bmp.copyPixelsFromBuffer(buf)
-            // Only call setImageBitmap once per bitmap instance — it triggers
-            // requestLayout() which causes flicker at 60fps. After that, the
-            // pixel data is already in the bitmap; invalidate() is enough.
-            if (!bitmapBound) {
-                pigView.setImageBitmap(bmp)
-                bitmapBound = true
-            } else {
-                pigView.invalidate()
-            }
+            back.copyPixelsFromBuffer(buf)
+            // swap front/back
+            val tmp = bitmap; bitmap = back; backBitmap = tmp
+            pigView.setImageBitmap(bitmap)
             pigView.layout(0, bubbleHeadroom, w, bubbleHeadroom + h)
             // size the bubble to its content, bottom-anchored just above the pig
             if (bubble.visibility == View.VISIBLE) {
@@ -245,10 +247,14 @@ class PigService : Service(), Choreographer.FrameCallback {
                 bubble.layout(0, bubbleHeadroom - bh - 6, bw, bubbleHeadroom - 6)
             }
         }
-        // move the window with the pig
+        // Move the window with the pig — but THROTTLE to ~20fps and only when
+        // the position actually changed by >=2px. updateViewLayout is a binder
+        // IPC that recomposites the whole overlay; at 60fps it causes flicker.
         val nx = PigNative.pigX()
         val ny = PigNative.pigY() - bubbleHeadroom
-        if (nx != params.x || ny != params.y) {
+        val now = android.os.SystemClock.uptimeMillis()
+        if ((abs(nx - lastWindowX) >= 2 || abs(ny - lastWindowY) >= 2) && now - lastWindowUpdate >= 50) {
+            lastWindowX = nx; lastWindowY = ny; lastWindowUpdate = now
             params.x = nx; params.y = ny
             try { wm.updateViewLayout(overlay, params) } catch (_: Exception) {}
         }
@@ -335,7 +341,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         val apiKey = prefs.getString("api_key", "")!!
         val baseUrl = prefs.getString("base_url", "https://api.deepseek.com/v1")!!
         val model = prefs.getString("model", "deepseek-chat")!!
-        var system = "你是桌面小猪宠物 Pi Pig 🐷，可爱温暖。用中文口语回答，最多2句话，适合语音朗读，不要列表和Markdown。"
+        var system = "你是桌面小猪宠物 Pi Pig 🐷，一只可爱温暖的小猪。说话要带语气词，比如'嗯嗯''哇''嘿嘿''呀''哦'，像小朋友一样活泼。用中文口语回答，最多2句话，适合语音朗读，不要列表和Markdown。认真听用户的问题，直接回答，不要说无关的话。"
         val kb = PigNative.knowledgeContext(text)
         if (kb.isNotEmpty()) system += "\n\n" + kb
         return if (LocalBrain.ready) {

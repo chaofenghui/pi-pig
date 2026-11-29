@@ -124,7 +124,7 @@ object AudioBrain {
         return try {
             val contents = listOf(
                 VlmContent("audio", wavPath),
-                VlmContent("text", "请仔细听这段中文语音，逐字转写成简体中文。只输出转写文本，不要回答、不要解释、不要翻译。"),
+                VlmContent("text", "转写这段语音为简体中文，只输出转写结果。"),
             )
             val msgs = arrayOf(VlmChatMessage("user", contents))
             val templated = runBlocking {
