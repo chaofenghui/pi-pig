@@ -30,6 +30,8 @@ import kotlinx.coroutines.runBlocking
  */
 object AudioBrain {
     private const val TAG = "PiPigAudio"
+    // Gemma-4-E2B audio encoder runs on the Hexagon NPU (Qwen3-ASR's encoder
+    // has ops HTP rejects, and GenieX ignores CPU fallback for VLM).
     const val MODEL = "google/gemma-4-E2B-it-qat-q4_0-gguf"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -106,6 +108,47 @@ object AudioBrain {
             } finally {
                 starting = false
             }
+        }
+    }
+
+    /**
+     * Two-stage voice turn:
+     *  1. Gemma transcribes the clip (short, fast — no persona reasoning).
+     *  2. The transcript goes to the text brain with knowledge-base context
+     *     (Qwen3 on NPU, or cloud fallback), so answers use the built-in
+     *     textbooks/vocab instead of free-associating from raw audio.
+     * Returns "ERR:…" on failure, otherwise the spoken reply.
+     */
+    fun transcribe(wavPath: String): String {
+        val engine = vlm ?: return "ERR:语音模型还没就绪"
+        return try {
+            val contents = listOf(
+                VlmContent("audio", wavPath),
+                VlmContent("text", "请仔细听这段中文语音，逐字转写成简体中文。只输出转写文本，不要回答、不要解释、不要翻译。"),
+            )
+            val msgs = arrayOf(VlmChatMessage("user", contents))
+            val templated = runBlocking {
+                engine.applyChatTemplate(msgs, null, false).getOrThrow()
+            }
+            val cfg = engine.injectMediaPathsToConfig(msgs, GenerationConfig(maxTokens = 96))
+            runBlocking { engine.reset() }
+            val sb = StringBuilder()
+            var err: Throwable? = null
+            runBlocking {
+                engine.generateStreamFlow(templated.formattedText, cfg).collect { r ->
+                    when (r) {
+                        is LlmStreamResult.Token -> sb.append(r.text)
+                        is LlmStreamResult.Error -> err = r.throwable
+                        is LlmStreamResult.Completed -> {}
+                    }
+                }
+            }
+            err?.let { return "ERR:${it.message ?: "转写失败"}" }
+            var text = sb.toString().trim()
+            text = text.replace(Regex("<\\|[^>]*\\|>"), "").trim()
+            if (text.isEmpty()) "ERR:没听清内容" else text
+        } catch (t: Throwable) {
+            "ERR:${t.message ?: t.javaClass.simpleName}"
         }
     }
 

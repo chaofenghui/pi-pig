@@ -1,6 +1,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod knowledge;
+pub use knowledge::KnowledgeBase;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PigMood {
     Idle,
@@ -34,18 +37,28 @@ pub struct Pig {
     pub chat_message: String,
     /// vertical bounce offset applied at draw time (feet stay planted)
     pub bob: i32,
+    /// eased sub-pixel bounce for smooth motion (Android renders this)
+    pub bob_f: f32,
+    /// eased horizontal position for smooth wandering
+    pub x_f: f32,
     /// True while the mouse cursor is over the pig. Freezes movement so a user
     /// can actually hit a moving target with the right-click menu.
     pub paused_by_hover: bool,
 
     aspect: f32,
     velocity: f64,
+    /// eased velocity actually applied (ramps toward `velocity`)
+    vel_smooth: f64,
+    x_accum: f64,
     walking: bool,
     pose: Pose,
     next_pose_at: Instant,
     next_move_at: Instant,
     mood_until: Option<Instant>,
     bubble_until: Option<Instant>,
+    last_tick: Instant,
+    bob_target: f32,
+    anim_t: f32,
 }
 
 impl Pig {
@@ -66,15 +79,22 @@ impl Pig {
             chat_bubble_visible: false,
             chat_message: String::new(),
             bob: 0,
+            bob_f: 0.0,
+            x_f: ((screen_w - width) / 2) as f32,
             paused_by_hover: false,
             aspect,
             velocity: 1.6,
+            vel_smooth: 0.0,
+            x_accum: ((screen_w - width) / 2) as f64,
             walking: true,
             pose: Pose::Normal,
             next_pose_at: Instant::now() + Duration::from_millis(300),
             next_move_at: Instant::now() + Duration::from_secs(fastrand::u64(3..7)),
             mood_until: None,
             bubble_until: None,
+            last_tick: Instant::now(),
+            bob_target: 0.0,
+            anim_t: 0.0,
         }
     }
 
@@ -87,6 +107,7 @@ impl Pig {
         p.width = width;
         p.height = height;
         p.bob = 0;
+        p.bob_f = 0.0;
         p.auto_move = false;
         p.pose = Pose::Normal;
         p
@@ -101,6 +122,11 @@ impl Pig {
     pub fn set_size(&mut self, height: i32) {
         self.height = height;
         self.width = (height as f32 * self.aspect) as i32;
+    }
+
+    /// Smoothly chase a target with an exponential ease (frame-rate independent).
+    fn ease(cur: f32, target: f32, dt: f32, rate: f32) -> f32 {
+        cur + (target - cur) * (1.0 - (-rate * dt).exp())
     }
 
     pub fn show_bubble(&mut self, msg: String) {
@@ -120,6 +146,9 @@ impl Pig {
 
     pub fn tick(&mut self, screen_w: i32, screen_h: i32) {
         let now = Instant::now();
+        let dt = (now - self.last_tick).as_secs_f32().clamp(0.0, 0.1);
+        self.last_tick = now;
+        self.anim_t += dt;
 
         // expire transient moods / the chat bubble
         if let Some(t) = self.mood_until {
@@ -161,19 +190,26 @@ impl Pig {
                     self.next_move_at = now + Duration::from_secs(fastrand::u64(2..6));
                 }
             }
-            if self.walking {
-                self.x += self.velocity as i32;
-                if self.x < 0 {
-                    self.x = 0;
-                    self.velocity = self.velocity.abs();
-                    self.facing_right = true;
-                }
-                if self.x + self.width > screen_w {
-                    self.x = screen_w - self.width;
-                    self.velocity = -self.velocity.abs();
-                    self.facing_right = false;
-                }
+            // ease velocity toward target (soft start/stop, no jerky reversals)
+            let target = if self.walking { self.velocity } else { 0.0 };
+            self.vel_smooth += (target - self.vel_smooth) * (1.0 - (-6.0 * dt as f64).exp());
+            self.x_accum += self.vel_smooth * dt as f64 * 60.0;
+            if self.x_accum < 0.0 {
+                self.x_accum = 0.0;
+                self.velocity = self.velocity.abs();
+                self.facing_right = true;
             }
+            if self.x_accum + self.width as f64 > screen_w as f64 {
+                self.x_accum = screen_w as f64 - self.width as f64;
+                self.velocity = -self.velocity.abs();
+                self.facing_right = false;
+            }
+            self.x = self.x_accum.round() as i32;
+            self.x_f = self.x_accum as f32;
+        } else {
+            self.x_accum = self.x as f64;
+            self.x_f = self.x as f32;
+            self.vel_smooth = 0.0;
         }
 
         // feet stay on the floor line unless being dragged
@@ -190,14 +226,14 @@ impl Pig {
                 PigMood::Happy => {
                     // excited little hops
                     self.pose = if self.pose == Pose::Squash { Pose::Normal } else { Pose::Squash };
-                    self.bob = if self.pose == Pose::Normal { -7 } else { 0 };
-                    self.next_pose_at = now + Duration::from_millis(150);
+                    self.bob_target = if self.pose == Pose::Normal { -8.0 } else { 0.0 };
+                    self.next_pose_at = now + Duration::from_millis(180);
                 }
                 PigMood::Talking => {
                     // gentle bounce while speaking
                     self.pose = if self.pose == Pose::Squash { Pose::Normal } else { Pose::Squash };
-                    self.bob = if self.pose == Pose::Normal { -3 } else { 0 };
-                    self.next_pose_at = now + Duration::from_millis(320);
+                    self.bob_target = if self.pose == Pose::Normal { -3.5 } else { 0.0 };
+                    self.next_pose_at = now + Duration::from_millis(340);
                 }
                 PigMood::Thinking => {
                     // head tilt + occasional blink
@@ -208,15 +244,15 @@ impl Pig {
                     } else {
                         Pose::TiltL
                     };
-                    self.bob = 0;
-                    self.next_pose_at = now + Duration::from_millis(160);
+                    self.bob_target = 0.0;
+                    self.next_pose_at = now + Duration::from_millis(220);
                 }
                 PigMood::Idle => {
                     if self.walking && self.auto_move && !self.dragging {
                         // waddle: rock side to side while stepping
                         self.pose = if self.pose == Pose::TiltL { Pose::TiltR } else { Pose::TiltL };
-                        self.bob = if self.pose == Pose::TiltL { -2 } else { 0 };
-                        self.next_pose_at = now + Duration::from_millis(170);
+                        self.bob_target = if self.pose == Pose::TiltL { -2.5 } else { 0.0 };
+                        self.next_pose_at = now + Duration::from_millis(200);
                     } else {
                         // standing: mostly still, blink now and then, rare tilt
                         self.pose = match self.pose {
@@ -232,7 +268,7 @@ impl Pig {
                                 }
                             }
                         };
-                        self.bob = 0;
+                        self.bob_target = 0.0;
                         self.next_pose_at = now
                             + Duration::from_millis(if self.pose == Pose::Normal {
                                 fastrand::u64(700..2600)
@@ -243,6 +279,11 @@ impl Pig {
                 }
             }
         }
+
+        // ── smooth breathing + eased bob (kills the stiff frame-snapping) ──
+        let breathe = if self.walking { 0.0 } else { (self.anim_t * 2.2).sin() * 1.2 };
+        self.bob_f = Self::ease(self.bob_f, self.bob_target + breathe, dt, 14.0);
+        self.bob = self.bob_f.round() as i32;
     }
 
     /// Which embedded sprite frame to draw right now

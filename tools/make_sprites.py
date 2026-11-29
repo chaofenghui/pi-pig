@@ -1,230 +1,155 @@
-"""Process the pig artwork into animation sprite frames for the desktop pet.
+"""Draw a kawaii chibi pig from scratch (vector shapes, supersampled).
 
-Pipeline:
-  1. Remove the pink background (two-tone: light pink + darker rose circle)
-     via edge-seeded flood classification, then eat the anti-alias halo.
-  2. Drop the watermark (keep only the largest connected foreground component).
-  3. Crop to the pig, then synthesize animation frames:
-       idle, blink, tilt-left, tilt-right, squash(happy)
-     All frames share ONE canvas, anchored bottom-center so feet stay planted.
-  4. Binarize alpha (color-key rendering needs hard edges), fill transparent
-     pixels with magenta (0xFF00FF), quantize to a palette PNG (small embed).
+Replaces the old photo-derived sprite: bigger head, huge sparkly eyes,
+blush cheeks, tiny snout, stubby feet, soft outlines, pastel palette.
+Synthesizes the five animation frames the pet core expects:
+  idle, blink, tilt_l, tilt_r, squash(happy)
+All frames share ONE canvas anchored bottom-center so feet stay planted.
+
+Outputs:
+  assets/frames/*.png          magenta color-key (Windows layered window)
+  android/assets/frames/*.png  real alpha (Android bitmap)
 """
+import math
 import os
-from collections import deque
 
 from PIL import Image, ImageDraw
 
-SRC = r"C:\WoS_AI\pi-agent\assets\pig_src.png"
-OUT = r"C:\WoS_AI\pi-agent\assets\frames"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT_WIN = os.path.join(ROOT, "assets", "frames")
+OUT_AND = os.path.join(ROOT, "android", "assets", "frames")
+os.makedirs(OUT_WIN, exist_ok=True)
+os.makedirs(OUT_AND, exist_ok=True)
+
+SS = 3                      # supersample factor
+CW, CH = 340, 360           # final canvas
+W, H = CW * SS, CH * SS
 MAGENTA = (255, 0, 255)
-TARGET_H = 300  # sprite canvas height in px (2x the default on-screen size)
 
-os.makedirs(OUT, exist_ok=True)
-
-img = Image.open(SRC).convert("RGB")
-W, H = img.size
-px = img.load()
-
-
-def dist(a, b):
-    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
-
-
-# --- 1. background classification -----------------------------------------
-# Two background tones sampled from corners/edges (avoid the watermark strip).
-c_light = px[W - 3, 5]
-c_rose = px[3, 5]
-# if both corners happen to be the same tone, grab rose from left-middle
-if dist(c_light, c_rose) < 20:
-    c_rose = px[3, H // 2]
-
-TOL = 48
-HALO_TOL = 78
+BODY = (255, 205, 214)
+BODY_DARK = (247, 178, 192)
+BELLY = (255, 228, 233)
+OUTLINE = (140, 82, 96)
+SNOUT = (250, 168, 186)
+NOSTRIL = (196, 106, 128)
+BLUSH = (255, 150, 170)
+EYE = (66, 44, 54)
+MOUTH = (166, 92, 110)
+INNER_EAR = (250, 160, 180)
 
 
-def is_bg_color(p):
-    return dist(p, c_light) < TOL or dist(p, c_rose) < TOL
+def s(v):
+    return int(round(v * SS))
 
 
-fg = [[True] * W for _ in range(H)]  # True = foreground (pig) until proven bg
-
-# flood from every border pixel that looks like background
-seen = [[False] * W for _ in range(H)]
-dq = deque()
-for x in range(W):
-    for y in (0, 1, H - 1, H - 2):
-        if is_bg_color(px[x, y]) and not seen[y][x]:
-            seen[y][x] = True
-            fg[y][x] = False
-            dq.append((x, y))
-for y in range(H):
-    for x in (0, 1, W - 1, W - 2):
-        if is_bg_color(px[x, y]) and not seen[y][x]:
-            seen[y][x] = True
-            fg[y][x] = False
-            dq.append((x, y))
-
-while dq:
-    x, y = dq.popleft()
-    for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
-        if 0 <= nx < W and 0 <= ny < H and not seen[ny][nx]:
-            if is_bg_color(px[nx, ny]):
-                seen[ny][nx] = True
-                fg[ny][nx] = False
-                dq.append((nx, ny))
-
-# eat the anti-alias halo: two dilation passes of bg into fg, but only where
-# the pixel is fairly close to a bg tone (never touches the dark outline)
-for _ in range(2):
-    border = []
-    for y in range(1, H - 1):
-        row = fg[y]
-        for x in range(1, W - 1):
-            if row[x] and (not fg[y][x - 1] or not fg[y][x + 1]
-                           or not fg[y - 1][x] or not fg[y + 1][x]):
-                p = px[x, y]
-                if dist(p, c_light) < HALO_TOL or dist(p, c_rose) < HALO_TOL:
-                    border.append((x, y))
-    for x, y in border:
-        fg[y][x] = False
-
-# --- 2. keep largest connected foreground component (drops watermark) -----
-lab = [[0] * W for _ in range(H)]
-best_id, best_n = 0, 0
-cur = 0
-for y in range(H):
-    for x in range(W):
-        if fg[y][x] and lab[y][x] == 0:
-            cur += 1
-            n = 0
-            dq.append((x, y))
-            lab[y][x] = cur
-            while dq:
-                cx, cy = dq.popleft()
-                n += 1
-                for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
-                    if 0 <= nx < W and 0 <= ny < H and fg[ny][nx] and lab[ny][nx] == 0:
-                        lab[ny][nx] = cur
-                        dq.append((nx, ny))
-            if n > best_n:
-                best_n, best_id = n, cur
-
-alpha = [[255 if lab[y][x] == best_id else 0 for x in range(W)] for y in range(H)]
-
-# --- 3. crop to content ----------------------------------------------------
-min_x, max_x, min_y, max_y = W, -1, H, -1
-for y in range(H):
-    for x in range(W):
-        if alpha[y][x]:
-            if x < min_x: min_x = x
-            if x > max_x: max_x = x
-            if y < min_y: min_y = y
-            if y > max_y: max_y = y
-print(f"pig bbox: x {min_x}..{max_x}  y {min_y}..{max_y}  ({max_x-min_x+1}x{max_y-min_y+1})")
-
-pig_rgba = Image.new("RGBA", (max_x - min_x + 1, max_y - min_y + 1))
-pp = pig_rgba.load()
-for y in range(pig_rgba.height):
-    for x in range(pig_rgba.width):
-        sx, sy = x + min_x, y + min_y
-        pp[x, y] = px[sx, sy][0], px[sx, sy][1], px[sx, sy][2], alpha[sy][sx]
-
-# scale so the pig body is TARGET_H tall
-scale = TARGET_H / pig_rgba.height
-new_w = max(1, int(round(pig_rgba.width * scale)))
-pig_rgba = pig_rgba.resize((new_w, TARGET_H), Image.LANCZOS)
-
-# body colour = most common colour in the middle band (for blink eyelids)
-from collections import Counter
-cnt = Counter()
-for y in range(int(TARGET_H * 0.55), int(TARGET_H * 0.75), 3):
-    for x in range(0, new_w, 3):
-        r, g, b, a = pig_rgba.getpixel((x, y))
-        if a > 200:
-            cnt[(r // 8 * 8, g // 8 * 8, b // 8 * 8)] += 1
-body = cnt.most_common(1)[0][0]
-outline = (62, 35, 35)
-print("body colour:", body)
+def ell(d, cx, cy, rx, ry, fill, outline=None, ow=0):
+    d.ellipse([s(cx - rx), s(cy - ry), s(cx + rx), s(cy + ry)],
+              fill=fill, outline=outline, width=s(ow) if ow else 0)
 
 
-# --- frame synthesis -------------------------------------------------------
-def binarize_and_fill(rgba: Image.Image) -> Image.Image:
-    """hard alpha edges + magenta fill, returned as P-mode PNG-ready RGB"""
-    out = Image.new("RGB", rgba.size, MAGENTA)
-    src = rgba.load()
-    dst = out.load()
-    w, h = rgba.size
-    for y in range(h):
-        for x in range(w):
-            r, g, b, a = src[x, y]
-            if a >= 128:
-                dst[x, y] = (r, g, b)
-    return out
+def draw_pig(blink=False, happy=False):
+    """Return an RGBA image of the pig on transparent bg, canvas W×H."""
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    cx = CW / 2
+
+    # ── tail (little curl behind, right side) ──
+    d.arc([s(cx + 96), s(238), s(cx + 132), s(272)], 200, 420,
+          fill=OUTLINE, width=s(4))
+    d.arc([s(cx + 100), s(242), s(cx + 128), s(268)], 200, 420,
+          fill=BODY_DARK, width=s(2))
+
+    # ── feet (stubby, behind body bottom) ──
+    for fx in (cx - 52, cx + 52):
+        ell(d, fx, 330, 26, 16, BODY_DARK, OUTLINE, 3)
+
+    # ── body (pear shape) ──
+    ell(d, cx, 268, 96, 78, BODY, OUTLINE, 4)
+    ell(d, cx, 284, 62, 48, BELLY)
+
+    # ── arms (tiny nubs) ──
+    ell(d, cx - 92, 262, 18, 26, BODY, OUTLINE, 3)
+    ell(d, cx + 92, 262, 18, 26, BODY, OUTLINE, 3)
+
+    # ── ears (rounded triangles via polygon + ellipse caps) ──
+    for side in (-1, 1):
+        ex = cx + side * 66
+        pts = [(s(ex - 26), s(96)), (s(ex + 26), s(96)),
+               (s(ex + side * 10), s(34))]
+        d.polygon(pts, fill=BODY, outline=OUTLINE, width=s(3))
+        ell(d, ex + side * 8, 52, 14, 16, BODY)
+        ell(d, ex + side * 6, 66, 12, 16, INNER_EAR)
+
+    # ── head (big!) ──
+    ell(d, cx, 150, 108, 96, BODY, OUTLINE, 4)
+
+    # ── blush ──
+    ell(d, cx - 74, 186, 20, 12, BLUSH)
+    ell(d, cx + 74, 186, 20, 12, BLUSH)
+
+    # ── eyes ──
+    if blink or happy:
+        # closed happy arcs  ^ ^
+        for side in (-1, 1):
+            ex = cx + side * 46
+            d.arc([s(ex - 18), s(150), s(ex + 18), s(182)],
+                  200, 340, fill=EYE, width=s(6))
+    else:
+        for side in (-1, 1):
+            ex = cx + side * 46
+            ell(d, ex, 164, 17, 21, EYE)
+            ell(d, ex - 5, 156, 6, 7, (255, 255, 255))     # big sparkle
+            ell(d, ex + 6, 172, 3, 3, (255, 255, 255))     # small sparkle
+
+    # ── snout ──
+    ell(d, cx, 196, 30, 21, SNOUT, OUTLINE, 3)
+    ell(d, cx - 11, 196, 5, 8, NOSTRIL)
+    ell(d, cx + 11, 196, 5, 8, NOSTRIL)
+
+    # ── mouth (little w smile under snout) ──
+    d.arc([s(cx - 16), s(214), s(cx), s(228)], 20, 160, fill=MOUTH, width=s(3))
+    d.arc([s(cx), s(214), s(cx + 16), s(228)], 20, 160, fill=MOUTH, width=s(3))
+
+    return img.resize((CW, CH), Image.LANCZOS)
 
 
-def make_blink(base: Image.Image) -> Image.Image:
-    """cover the two white eye blobs with body-colour lids + lash arcs"""
-    w, h = base.size
-    p = base.load()
-    # find near-white pixels in the upper half -> eye whites
-    xs_l, xs_r = [], []
-    for y in range(0, int(h * 0.55)):
-        for x in range(w):
-            r, g, b, a = p[x, y]
-            if a > 200 and r > 235 and g > 235 and b > 235:
-                (xs_l if x < w / 2 else xs_r).append((x, y))
-    out = base.copy()
-    d = ImageDraw.Draw(out)
-    for pts in (xs_l, xs_r):
-        if not pts:
-            continue
-        xs = [q[0] for q in pts]
-        ys = [q[1] for q in pts]
-        ex0, ex1, ey0, ey1 = min(xs), max(xs), min(ys), max(ys)
-        cx, cy = (ex0 + ex1) / 2, (ey0 + ey1) / 2
-        rw, rh = (ex1 - ex0) / 2 + 2, (ey1 - ey0) / 2 + 2
-        d.ellipse([cx - rw, cy - rh, cx + rw, cy + rh], fill=body + (255,))
-        # closed-eye lash: a downward arc across the lid
-        d.arc([cx - rw * 0.8, cy - rh * 0.5, cx + rw * 0.8, cy + rh * 0.9],
-              start=15, end=165, fill=outline + (255,), width=max(3, int(rh * 0.22)))
-    return out
-
-
-def anchored_canvas(frames: dict, pad=14):
-    """one shared canvas, every frame anchored bottom-center"""
-    cw = max(f.width for f in frames.values()) + pad * 2
-    ch = max(f.height for f in frames.values()) + pad * 2
-    canvas = {}
+def anchored(frames, pad=10):
+    """One shared canvas, every frame anchored bottom-center."""
+    w = max(f.width for f in frames.values()) + pad * 2
+    h = max(f.height for f in frames.values()) + pad * 2
+    out = {}
     for name, f in frames.items():
-        c = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        ox = (cw - f.width) // 2
-        oy = ch - pad - f.height  # bottom aligned
-        c.paste(f, (ox, oy), f)
-        canvas[name] = c
-    return canvas
+        c = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        c.paste(f, ((w - f.width) // 2, h - pad - f.height), f)
+        out[name] = c
+    return out
 
 
-idle = pig_rgba
-blink = make_blink(pig_rgba)
-tilt_l = pig_rgba.rotate(4, resample=Image.BICUBIC, expand=True)
-tilt_r = pig_rgba.rotate(-4, resample=Image.BICUBIC, expand=True)
-sw, sh = pig_rgba.size
-squash = pig_rgba.resize((int(sw * 1.07), int(sh * 0.93)), Image.LANCZOS)
+idle = draw_pig()
+blink = draw_pig(blink=True)
+happy = draw_pig(happy=True)
+tilt_l = idle.rotate(5, resample=Image.BICUBIC, expand=True)
+tilt_r = idle.rotate(-5, resample=Image.BICUBIC, expand=True)
+sw, sh = idle.size
+squash = happy.resize((int(sw * 1.06), int(sh * 0.94)), Image.LANCZOS)
 
-canvas = anchored_canvas({
-    "idle": idle, "blink": blink, "tilt_l": tilt_l,
-    "tilt_r": tilt_r, "squash": squash,
-})
+canvas = anchored({"idle": idle, "blink": blink, "tilt_l": tilt_l,
+                   "tilt_r": tilt_r, "squash": squash})
 print("canvas:", list(canvas.values())[0].size)
 
-# NOTE: no palette quantization — the magenta color-key must stay EXACT
-# (255,0,255) or the layered-window transparency breaks. Flat magenta areas
-# compress to almost nothing in PNG anyway.
 for name, c in canvas.items():
-    rgb = binarize_and_fill(c)
-    path = os.path.join(OUT, f"{name}.png")
-    rgb.save(path, optimize=True)
-    print(f"  {name}.png  {os.path.getsize(path)//1024} KB")
+    # Android: real alpha
+    c.save(os.path.join(OUT_AND, f"{name}.png"), optimize=True)
+    # Windows: hard alpha + magenta color-key
+    rgb = Image.new("RGB", c.size, MAGENTA)
+    px = c.load()
+    rp = rgb.load()
+    for y in range(c.height):
+        for x in range(c.width):
+            r, g, b, a = px[x, y]
+            if a >= 128:
+                rp[x, y] = (r, g, b)
+    rgb.save(os.path.join(OUT_WIN, f"{name}.png"), optimize=True)
+    print(f"  {name}.png")
 
 print("done")

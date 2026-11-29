@@ -15,10 +15,17 @@
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
-use pi_pig_core::{Pig, PigMood};
+use pi_pig_core::{KnowledgeBase, Pig, PigMood};
 use std::sync::Mutex;
 
 static PIG: Mutex<Option<Pig>> = Mutex::new(None);
+static KB: Mutex<Option<KnowledgeBase>> = Mutex::new(None);
+
+fn kb_context(query: &str) -> String {
+    let mut guard = KB.lock().unwrap();
+    let kb = guard.get_or_insert_with(KnowledgeBase::new);
+    kb.build_context_prompt(query)
+}
 /// Decoded RGBA frames: (name, width, height, bytes). Mirrored variants are
 /// produced at load time so the pig can face left without a canvas transform.
 static FRAMES: Mutex<Vec<(&'static str, u32, u32, Vec<u8>)>> = Mutex::new(Vec::new());
@@ -151,19 +158,42 @@ pub extern "system" fn Java_com_pipig_app_PigNative_tick(
     let empty = env.new_byte_array(0).unwrap().into_raw();
     let Some((_, fw, fh, raw)) = frame else { return empty };
 
-    // Scale the 322×348 source to the pig's on-screen size (nearest neighbour —
-    // the sprite is chunky pixel art, so this looks right and costs nothing).
+    // Scale the source to the pig's on-screen size with bilinear filtering and
+    // sub-pixel bob offset — smooth, not chunky nearest-neighbour.
     let out_w = pig.width.max(1) as u32;
     let out_h = (pig.height + BOB_ROOM).max(1) as u32;
     let mut out = vec![0u8; (out_w * out_h * 4) as usize];
-    let y_off = (BOB_ROOM + pig.bob).max(0) as u32;
-    for y in 0..pig.height.min(out_h as i32 - y_off as i32).max(0) as u32 {
-        let sy = (y as u64 * *fh as u64 / pig.height as u64) as u32;
+    let y_off = (BOB_ROOM as f32 + pig.bob_f).max(0.0);
+    let fw = *fw as f32;
+    let fh = *fh as f32;
+    let scale_x = fw / out_w as f32;
+    let scale_y = fh / pig.height.max(1) as f32;
+    let fw_i = fw as i32;
+    let fh_i = fh as i32;
+    for y in 0..out_h {
+        let sy = y as f32 - y_off;
+        if sy < 0.0 || sy >= pig.height as f32 {
+            continue;
+        }
+        let fy = sy * scale_y;
+        let y0 = (fy.floor() as i32).clamp(0, fh_i - 1);
+        let y1 = (y0 + 1).min(fh_i - 1);
+        let wy = fy - y0 as f32;
         for x in 0..out_w {
-            let sx = (x as u64 * *fw as u64 / out_w as u64) as u32;
-            let src = ((sy * fw + sx) * 4) as usize;
-            let dst = (((y + y_off) * out_w + x) * 4) as usize;
-            out[dst..dst + 4].copy_from_slice(&raw[src..src + 4]);
+            let fx = x as f32 * scale_x;
+            let x0 = (fx.floor() as i32).clamp(0, fw_i - 1);
+            let x1 = (x0 + 1).min(fw_i - 1);
+            let wx = fx - x0 as f32;
+            let i00 = ((y0 * fw_i + x0) * 4) as usize;
+            let i01 = ((y0 * fw_i + x1) * 4) as usize;
+            let i10 = ((y1 * fw_i + x0) * 4) as usize;
+            let i11 = ((y1 * fw_i + x1) * 4) as usize;
+            let dst = ((y * out_w + x) * 4) as usize;
+            for c in 0..4 {
+                let top = raw[i00 + c] as f32 * (1.0 - wx) + raw[i01 + c] as f32 * wx;
+                let bot = raw[i10 + c] as f32 * (1.0 - wx) + raw[i11 + c] as f32 * wx;
+                out[dst + c] = (top * (1.0 - wy) + bot * wy).round() as u8;
+            }
         }
     }
     *FRAME_DIMS.lock().unwrap() = (out_w, out_h);
@@ -238,11 +268,31 @@ pub extern "system" fn Java_com_pipig_app_PigNative_chat(
     let base_url = get(base_url);
     let api_key = get(api_key);
     let model = get(model);
-    let system = get(system);
+    let mut system = get(system);
     let user_text = get(user_text);
+
+    // ground the answer in the built-in knowledge base when it matches
+    let ctx = kb_context(&user_text);
+    if !ctx.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&ctx);
+    }
 
     let reply = chat_blocking(&base_url, &api_key, &model, &system, &user_text);
     env.new_string(reply).unwrap().into_raw()
+}
+
+/// Knowledge-base context for a transcript (used by the Kotlin two-stage
+/// voice path before it calls the text brain). Empty string when nothing matches.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_knowledgeContext(
+    mut env: JNIEnv,
+    _class: JClass,
+    query: JString,
+) -> jstring {
+    let q: String = env.get_string(&query).map(|v| v.into()).unwrap_or_default();
+    let ctx = kb_context(&q);
+    env.new_string(ctx).unwrap().into_raw()
 }
 
 fn chat_blocking(base_url: &str, api_key: &str, model: &str, system: &str, user: &str) -> String {

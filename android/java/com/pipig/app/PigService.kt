@@ -51,6 +51,8 @@ class PigService : Service(), Choreographer.FrameCallback {
     private var screenH = 2400
     private var frameBuf: ByteBuffer? = null
     private var bitmap: android.graphics.Bitmap? = null
+    private var bitmapBound = false  // setImageBitmap only once, then invalidate()
+    private var bubbleHeadroom = 300
     // short rolling context for the on-device model (role to content)
     private val history = ArrayDeque<Pair<String, String>>()
     // MagicVoice never fires ERROR_SPEECH_TIMEOUT on silence — watchdog it ourselves
@@ -90,7 +92,12 @@ class PigService : Service(), Choreographer.FrameCallback {
         buildOverlay()
 
         tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) tts?.language = java.util.Locale.CHINESE
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = java.util.Locale.CHINESE
+                // cute kid voice: higher pitch, slightly faster
+                tts?.setPitch(1.6f)
+                tts?.setSpeechRate(1.1f)
+            }
         }
 
         // On-device brains (GenieX / Hexagon NPU). Download once, then offline.
@@ -119,13 +126,20 @@ class PigService : Service(), Choreographer.FrameCallback {
     private fun buildOverlay() {
         overlay = FrameLayout(this)
         pigView = ImageView(this)
+        val d = resources.displayMetrics.density
         bubble = TextView(this).apply {
             visibility = View.GONE
             textSize = 13f
-            setTextColor(0xFF333333.toInt())
-            setBackgroundColor(0xF2FFFFFF.toInt())
-            setPadding(24, 16, 24, 16)
-            maxWidth = (resources.displayMetrics.density * 260).toInt()
+            setTextColor(0xFF4A3B40.toInt())
+            // rounded bubble instead of a hard white rectangle
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xF7FFFFFF.toInt())
+                cornerRadius = 14f * d
+                setStroke((1.5f * d).toInt(), 0x33E8A0B0)
+            }
+            setPadding((14 * d).toInt(), (9 * d).toInt(), (14 * d).toInt(), (9 * d).toInt())
+            maxWidth = (260 * d).toInt()
+            elevation = 4f * d
         }
         overlay.addView(bubble)
         overlay.addView(pigView)
@@ -148,13 +162,14 @@ class PigService : Service(), Choreographer.FrameCallback {
         )
         params.gravity = Gravity.TOP or Gravity.START
 
-        // Full-screen overlay swallows all touches on some launchers even with
-        // NOT_TOUCH_MODAL. The robust pattern: a tiny window sized to the pig,
-        // moved as the pig walks. Touches outside it never reach us.
+        // Tiny window sized to the pig + bubble headroom, moved as the pig walks.
+        // Touches outside it never reach us. Headroom is measured from the real
+        // bubble height each frame so long replies never clip or leave a box.
+        bubbleHeadroom = (150 * resources.displayMetrics.density).toInt()
         params.width = PigNative.pigW()
-        params.height = PigNative.pigH() + 200 // bubble headroom
+        params.height = PigNative.pigH() + bubbleHeadroom
         params.x = PigNative.pigX()
-        params.y = PigNative.pigY() - 200
+        params.y = PigNative.pigY() - bubbleHeadroom
 
         pigView.setOnTouchListener { _, ev -> onTouchPig(ev) }
         wm.addView(overlay, params)
@@ -205,17 +220,34 @@ class PigService : Service(), Choreographer.FrameCallback {
         val h = PigNative.pigH()
         if (rgba.isNotEmpty() && w > 0 && h > 0) {
             val bmp = bitmap?.takeIf { it.width == w && it.height == h }
-                ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also { bitmap = it }
+                ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also { bitmap = it; bitmapBound = false }
             val buf = frameBuf?.takeIf { it.capacity() == rgba.size } ?: ByteBuffer.allocate(rgba.size).also { frameBuf = it }
             buf.clear(); buf.put(rgba); buf.rewind()
             bmp.copyPixelsFromBuffer(buf)
-            pigView.setImageBitmap(bmp)
-            pigView.layout(0, 200, w, 200 + h)
-            bubble.layout(0, 0, bubble.measuredWidth.coerceAtLeast(1), 190)
+            // Only call setImageBitmap once per bitmap instance — it triggers
+            // requestLayout() which causes flicker at 60fps. After that, the
+            // pixel data is already in the bitmap; invalidate() is enough.
+            if (!bitmapBound) {
+                pigView.setImageBitmap(bmp)
+                bitmapBound = true
+            } else {
+                pigView.invalidate()
+            }
+            pigView.layout(0, bubbleHeadroom, w, bubbleHeadroom + h)
+            // size the bubble to its content, bottom-anchored just above the pig
+            if (bubble.visibility == View.VISIBLE) {
+                bubble.measure(
+                    View.MeasureSpec.makeMeasureSpec(params.width, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(bubbleHeadroom, View.MeasureSpec.AT_MOST)
+                )
+                val bw = bubble.measuredWidth.coerceAtLeast(1)
+                val bh = bubble.measuredHeight.coerceAtLeast(1)
+                bubble.layout(0, bubbleHeadroom - bh - 6, bw, bubbleHeadroom - 6)
+            }
         }
         // move the window with the pig
         val nx = PigNative.pigX()
-        val ny = PigNative.pigY() - 200
+        val ny = PigNative.pigY() - bubbleHeadroom
         if (nx != params.x || ny != params.y) {
             params.x = nx; params.y = ny
             try { wm.updateViewLayout(overlay, params) } catch (_: Exception) {}
@@ -278,23 +310,61 @@ class PigService : Service(), Choreographer.FrameCallback {
     private fun handleAudio(wav: java.io.File) {
         busy = true
         PigNative.setMood(2)
-        showBubble("🤔 让我想想…")
-        val system = "你是一只可爱的桌面小猪宠物 Pi Pig 🐷，聪明幽默温暖。回答要简短口语化（1-3句），适合语音朗读，不要用列表和Markdown。始终用中文回答。"
+        showBubble("👂 听到了，让我想想…")
         Thread {
-            val reply = AudioBrain.hear(wav.absolutePath, system)
-            handler.post {
-                busy = false
-                val isError = reply.startsWith("ERR:")
-                val shown = if (isError) reply.removePrefix("ERR:") else reply
-                showBubble(if (isError) shown else "🐷 $shown")
-                PigNative.setMood(if (isError) 0 else 1)
-                if (!isError) tts?.speak(shown, TextToSpeech.QUEUE_FLUSH, null, "reply")
-                if (continuous) {
-                    val delay = if (isError) 1500L else (shown.length * 180L).coerceIn(2000L, 20000L)
-                    handler.postDelayed({ if (continuous && !busy) startListening() }, delay)
-                }
+            val t0 = System.currentTimeMillis()
+            // stage 1: fast transcription only (short output = low latency)
+            val transcript = AudioBrain.transcribe(wav.absolutePath)
+            android.util.Log.i("PiPig", "transcribe ${System.currentTimeMillis() - t0}ms: $transcript")
+            if (transcript.startsWith("ERR:")) {
+                handler.post { finishTurn(transcript) }
+                return@Thread
             }
+            handler.post { showBubble("🤔 $transcript") }
+            // stage 2: answer from the knowledge base + text brain
+            val t1 = System.currentTimeMillis()
+            val reply = answerWithKnowledge(transcript)
+            android.util.Log.i("PiPig", "answer ${System.currentTimeMillis() - t1}ms")
+            handler.post { finishTurn(reply) }
         }.start()
+    }
+
+    /** Text answer grounded in the built-in knowledge base (shared Rust core). */
+    private fun answerWithKnowledge(text: String): String {
+        val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
+        val apiKey = prefs.getString("api_key", "")!!
+        val baseUrl = prefs.getString("base_url", "https://api.deepseek.com/v1")!!
+        val model = prefs.getString("model", "deepseek-chat")!!
+        var system = "你是桌面小猪宠物 Pi Pig 🐷，可爱温暖。用中文口语回答，最多2句话，适合语音朗读，不要列表和Markdown。"
+        val kb = PigNative.knowledgeContext(text)
+        if (kb.isNotEmpty()) system += "\n\n" + kb
+        return if (LocalBrain.ready) {
+            // keep only the last 2 turns — long history slows prefill a lot
+            val r = LocalBrain.chat(system + " /no_think", history.takeLast(4), text, 96)
+            if (!r.startsWith("ERR:")) {
+                history.addLast("user" to text)
+                history.addLast("assistant" to r)
+                while (history.size > 8) history.removeFirst()
+            }
+            r
+        } else if (apiKey.isNotEmpty()) {
+            PigNative.chat(baseUrl, apiKey, model, system, text)
+        } else {
+            "ERR:文本大脑还没就绪"
+        }
+    }
+
+    private fun finishTurn(reply: String) {
+        busy = false
+        val isError = reply.startsWith("ERR:")
+        val shown = if (isError) reply.removePrefix("ERR:") else reply
+        showBubble(if (isError) shown else "🐷 $shown")
+        PigNative.setMood(if (isError) 0 else 1)
+        if (!isError) tts?.speak(shown, TextToSpeech.QUEUE_FLUSH, null, "reply")
+        if (continuous) {
+            val delay = if (isError) 1500L else (shown.length * 180L).coerceIn(2000L, 20000L)
+            handler.postDelayed({ if (continuous && !busy) startListening() }, delay)
+        }
     }
 
     private fun stopListening() {

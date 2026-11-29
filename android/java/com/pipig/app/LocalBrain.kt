@@ -117,7 +117,10 @@ object LocalBrain {
      * Returns the reply, or "ERR:<reason>". Qwen3 thinking mode is disabled —
      * a voice pet wants short spoken answers, not an essay of deliberation.
      */
-    fun chat(system: String, history: List<Pair<String, String>>, userText: String): String {
+    fun chat(system: String, history: List<Pair<String, String>>, userText: String): String =
+        chat(system, history, userText, 128)
+
+    fun chat(system: String, history: List<Pair<String, String>>, userText: String, maxTokens: Int): String {
         val engine = llm ?: return "ERR:端侧模型还没就绪"
         return try {
             val msgs = ArrayList<ChatMessage>()
@@ -133,7 +136,7 @@ object LocalBrain {
                 engine.generateStreamFlow(
                     templated.formattedText,
                     null, null, 0,
-                    GenerationConfig(maxTokens = 256),
+                    GenerationConfig(maxTokens = maxTokens),
                 ).collect { r ->
                     when (r) {
                         is LlmStreamResult.Token -> sb.append(r.text)

@@ -43,9 +43,13 @@ class MicRecorder(private val outFile: File) {
         thread = Thread {
             val buf = ShortArray(sampleRate / 10) // 100ms frames
             val pcm = ArrayList<Short>(sampleRate * 10)
+            // rolling 300ms pre-roll so the first syllable isn't clipped, but
+            // leading silence is NOT fed to the audio encoder (it wrecks ASR)
+            val preRoll = ArrayDeque<ShortArray>()
             var speechFrames = 0
             var silenceFrames = 0
             var started = false
+            var noiseFloor = 300f
             val maxFrames = 150 // 15s hard cap
             var frames = 0
             while (running && frames < maxFrames) {
@@ -56,12 +60,27 @@ class MicRecorder(private val outFile: File) {
                 for (i in 0 until n) { val v = buf[i].toDouble(); sum += v * v }
                 val rms = Math.sqrt(sum / n).toFloat()
                 lastRms = rms
-                for (i in 0 until n) pcm.add(buf[i])
-                val voiced = rms > 500 // energy threshold
-                if (voiced) { speechFrames++; silenceFrames = 0; started = true }
-                else if (started) silenceFrames++
-                // stop after 1.2s trailing silence once we've heard speech
-                if (started && silenceFrames >= 12) break
+                val frame = buf.copyOf(n)
+                if (!started) {
+                    // adapt noise floor from quiet frames; speech = 3x floor
+                    if (rms < noiseFloor * 2) noiseFloor = noiseFloor * 0.9f + rms * 0.1f
+                    preRoll.addLast(frame)
+                    if (preRoll.size > 3) preRoll.removeFirst()
+                } else {
+                    for (v in frame) pcm.add(v)
+                }
+                val threshold = maxOf(400f, noiseFloor * 3f)
+                val voiced = rms > threshold
+                if (voiced) {
+                    if (!started) {
+                        started = true
+                        for (pf in preRoll) for (v in pf) pcm.add(v)
+                        preRoll.clear()
+                    }
+                    speechFrames++; silenceFrames = 0
+                } else if (started) silenceFrames++
+                // stop after 0.5s trailing silence once we've heard speech
+                if (started && silenceFrames >= 5) break
                 // stop after 8s if never any speech
                 if (!started && frames >= 80) break
             }
@@ -69,8 +88,25 @@ class MicRecorder(private val outFile: File) {
             try { r.stop() } catch (_: Exception) {}
             r.release()
             record = null
-            if (speechFrames < 3) { onDone(null) } else { writeWav(pcm); onDone(outFile) }
+            if (speechFrames < 3) { onDone(null) } else {
+                normalize(pcm)
+                writeWav(pcm)
+                onDone(outFile)
+            }
         }.apply { start() }
+    }
+
+    /** Peak-normalize to ~73% full scale (cap gain 8x) so quiet speech is loud
+     *  enough for the audio encoder without amplifying pure noise. */
+    private fun normalize(pcm: ArrayList<Short>) {
+        var peak = 0
+        for (v in pcm) { val a = kotlin.math.abs(v.toInt()); if (a > peak) peak = a }
+        if (peak < 100) return
+        val gain = minOf(24000f / peak, 8f)
+        if (gain <= 1.05f) return
+        for (i in pcm.indices) {
+            pcm[i] = (pcm[i] * gain).toInt().coerceIn(-32768, 32767).toShort()
+        }
     }
 
     fun stop() { running = false }

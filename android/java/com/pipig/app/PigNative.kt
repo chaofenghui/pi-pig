@@ -18,6 +18,7 @@ object PigNative {
     external fun dragTo(x: Int, y: Int)
     external fun dragEnd()
     external fun chat(baseUrl: String, apiKey: String, model: String, system: String, userText: String): String
+    external fun knowledgeContext(query: String): String
 
     fun loadAssets(ctx: Context) {
         fun read(name: String): ByteArray = ctx.assets.open("frames/$name.png").use { it.readBytes() }
