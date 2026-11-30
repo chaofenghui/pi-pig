@@ -38,10 +38,42 @@ const TEXTBOOKS_JSON: &str = include_str!("../data/textbooks.json");
 
 impl KnowledgeBase {
     pub fn new() -> Self {
+        Self::from_json(VOCAB_JSON, TEXTBOOKS_JSON)
+    }
+
+    /// Load with external overrides: if `dir/vocab.json` or
+    /// `dir/textbooks.json` exists AND parses AND is non-empty, it replaces
+    /// the built-in data for that half; anything missing/broken falls back
+    /// to the embedded copy. A corrupt download can never brick the pig.
+    pub fn load_from_dir(dir: &str) -> Self {
+        let read = |name: &str, builtin: &str| -> String {
+            let path = std::path::Path::new(dir).join(name);
+            match std::fs::read_to_string(&path) {
+                Ok(s) if !s.trim().is_empty() => s,
+                _ => builtin.to_string(),
+            }
+        };
+        let vocab_raw = read("vocab.json", VOCAB_JSON);
+        let tb_raw = read("textbooks.json", TEXTBOOKS_JSON);
+        // Validate each half independently so one bad file doesn't discard
+        // the good one.
+        let vocab_ok = serde_json::from_str::<Vec<VocabWord>>(&vocab_raw)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let tb_ok = serde_json::from_str::<Vec<TextbookEntry>>(&tb_raw)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        Self::from_json(
+            if vocab_ok { &vocab_raw } else { VOCAB_JSON },
+            if tb_ok { &tb_raw } else { TEXTBOOKS_JSON },
+        )
+    }
+
+    fn from_json(vocab_json: &str, textbooks_json: &str) -> Self {
         let vocab: Vec<VocabWord> =
-            serde_json::from_str(VOCAB_JSON).expect("embedded vocab.json is valid");
+            serde_json::from_str(vocab_json).expect("vocab json is valid");
         let textbooks: Vec<TextbookEntry> =
-            serde_json::from_str(TEXTBOOKS_JSON).expect("embedded textbooks.json is valid");
+            serde_json::from_str(textbooks_json).expect("textbooks json is valid");
         let word_index = vocab
             .iter()
             .enumerate()
@@ -235,6 +267,31 @@ fn truncate_chars(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_from_dir_overrides_and_falls_back() {
+        let dir = std::env::temp_dir().join(format!("pipig_kb_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 1. empty dir → built-in data
+        let kb = KnowledgeBase::load_from_dir(dir.to_str().unwrap());
+        assert!(kb.vocab.len() > 1000);
+        // 2. valid override replaces vocab, textbooks stay built-in
+        let custom = r#"[{"word":"piglet","phonetic":"/ˈpɪɡlət/","meaning":"小猪","example":"A piglet is a baby pig.","level":"小学"}]"#;
+        std::fs::write(dir.join("vocab.json"), custom).unwrap();
+        let kb = KnowledgeBase::load_from_dir(dir.to_str().unwrap());
+        assert_eq!(kb.vocab.len(), 1);
+        assert!(kb.search("piglet").contains("小猪"));
+        assert!(kb.textbooks.len() > 50, "textbooks must fall back to built-in");
+        // 3. corrupt override → fall back, never panic
+        std::fs::write(dir.join("vocab.json"), "{not json!!").unwrap();
+        let kb = KnowledgeBase::load_from_dir(dir.to_str().unwrap());
+        assert!(kb.vocab.len() > 1000);
+        // 4. empty-array override is rejected too (a truncated download)
+        std::fs::write(dir.join("vocab.json"), "[]").unwrap();
+        let kb = KnowledgeBase::load_from_dir(dir.to_str().unwrap());
+        assert!(kb.vocab.len() > 1000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn every_level_has_vocabulary() {

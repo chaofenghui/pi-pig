@@ -19,6 +19,8 @@ object PigNative {
     external fun dragEnd()
     external fun chat(baseUrl: String, apiKey: String, model: String, system: String, userText: String): String
     external fun knowledgeContext(query: String): String
+    /** (Re)load knowledge JSON from this dir; missing/corrupt files fall back to built-in. */
+    external fun reloadKnowledge(dir: String)
 
     fun loadAssets(ctx: Context) {
         fun read(name: String): ByteArray = ctx.assets.open("frames/$name.png").use { it.readBytes() }

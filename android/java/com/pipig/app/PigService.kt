@@ -92,6 +92,9 @@ class PigService : Service(), Choreographer.FrameCallback {
 
         PigNative.initLog()
         PigNative.loadAssets(this)
+        // Knowledge base: external files (auto-updated) override built-in data
+        PigNative.reloadKnowledge(KnowledgeUpdater.dir(this).absolutePath)
+        KnowledgeUpdater.checkAsync(this)
 
         val dm = resources.displayMetrics
         screenW = dm.widthPixels

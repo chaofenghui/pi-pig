@@ -26,6 +26,26 @@ fn kb_context(query: &str) -> String {
     let kb = guard.get_or_insert_with(KnowledgeBase::new);
     kb.build_context_prompt(query)
 }
+
+/// (Re)load the knowledge base from an external directory (app filesDir).
+/// Files missing/corrupt there fall back to the compiled-in data, so this is
+/// always safe to call. Kotlin calls it at service start and after the
+/// auto-updater swaps in fresh JSON.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_reloadKnowledge(
+    mut env: JNIEnv,
+    _class: JClass,
+    dir: JString,
+) {
+    let dir: String = env.get_string(&dir).map(|v| v.into()).unwrap_or_default();
+    let kb = if dir.is_empty() {
+        KnowledgeBase::new()
+    } else {
+        KnowledgeBase::load_from_dir(&dir)
+    };
+    log(&format!("knowledge loaded: {} words, {} entries (dir={})", kb.vocab.len(), kb.textbooks.len(), dir));
+    *KB.lock().unwrap() = Some(kb);
+}
 /// Decoded RGBA frames: (name, width, height, bytes). Mirrored variants are
 /// produced at load time so the pig can face left without a canvas transform.
 static FRAMES: Mutex<Vec<(&'static str, u32, u32, Vec<u8>)>> = Mutex::new(Vec::new());

@@ -76,6 +76,29 @@ class MainActivity : Activity() {
                 finish()
             }
         })
+
+        // Knowledge base status + manual update (auto-check runs daily in the
+        // service; this button forces an immediate pull from the repo).
+        val kbStatus = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, pad / 2, 0, 0)
+            text = "📚 知识库：自动更新（每天检查一次，也可手动）"
+        }
+        root.addView(kbStatus)
+        root.addView(Button(this).apply {
+            text = "立即更新知识库"
+            setOnClickListener {
+                isEnabled = false
+                kbStatus.text = "📚 正在从仓库拉取最新知识库…"
+                KnowledgeUpdater.checkAsync(this@MainActivity, force = true) { updated, msg ->
+                    runOnUiThread {
+                        isEnabled = true
+                        kbStatus.text = "📚 $msg" + if (updated) "，小猪已用上新数据" else ""
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        })
         setContentView(root)
 
         // Permission granted → straight to the pig (on-device brain needs no key).
