@@ -32,7 +32,7 @@ import kotlinx.coroutines.runBlocking
  */
 object LocalBrain {
     private const val TAG = "PiPigBrain"
-    const val MODEL = "unsloth/Qwen3-1.7B-GGUF"
+    const val MODEL = "unsloth/Qwen3-4B-Instruct-2507-GGUF"
     private const val PRECISION = "Q4_0"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -121,7 +121,28 @@ object LocalBrain {
         chat(system, history, userText, 128)
 
     fun chat(system: String, history: List<Pair<String, String>>, userText: String, maxTokens: Int): String {
-        val engine = llm ?: return "ERR:端侧模型还没就绪"
+        val sb = StringBuilder()
+        val err = chatStream(system, history, userText, maxTokens) { sb.append(it) }
+        if (err != null) return "ERR:$err"
+        val text = sb.toString()
+            .replace(Regex("<[\\s\\S]*?</think>"), "")
+            .trim()
+        return if (text.isEmpty()) "ERR:模型没有输出" else text
+    }
+
+    /**
+     * Streaming chat: [onToken] fires per generated token (worker thread —
+     * feed VoiceBox directly, it is thread-safe). Returns null on success or
+     * an error message. The caller accumulates the full text for the bubble.
+     */
+    fun chatStream(
+        system: String,
+        history: List<Pair<String, String>>,
+        userText: String,
+        maxTokens: Int,
+        onToken: (String) -> Unit,
+    ): String? {
+        val engine = llm ?: return "端侧模型还没就绪"
         return try {
             val msgs = ArrayList<ChatMessage>()
             msgs.add(ChatMessage("system", system))
@@ -130,7 +151,6 @@ object LocalBrain {
             val templated = runBlocking {
                 engine.applyChatTemplate(msgs.toTypedArray(), null, false).getOrThrow()
             }
-            val sb = StringBuilder()
             var err: Throwable? = null
             runBlocking {
                 engine.generateStreamFlow(
@@ -139,19 +159,15 @@ object LocalBrain {
                     GenerationConfig(maxTokens = maxTokens),
                 ).collect { r ->
                     when (r) {
-                        is LlmStreamResult.Token -> sb.append(r.text)
+                        is LlmStreamResult.Token -> onToken(r.text)
                         is LlmStreamResult.Error -> err = r.throwable
                         is LlmStreamResult.Completed -> {}
                     }
                 }
             }
-            err?.let { return "ERR:${it.message ?: "推理失败"}" }
-            val text = sb.toString()
-                .replace(Regex("<think>[\\s\\S]*?</think>"), "")
-                .trim()
-            if (text.isEmpty()) "ERR:模型没有输出" else text
+            err?.let { it.message ?: "推理失败" }
         } catch (t: Throwable) {
-            "ERR:${t.message ?: t.javaClass.simpleName}"
+            t.message ?: t.javaClass.simpleName
         }
     }
 

@@ -449,7 +449,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         Thread {
             val t0 = System.currentTimeMillis()
             // stage 1: fast transcription only (short output = low latency)
-            val transcript = AudioBrain.transcribe(wav.absolutePath)
+            val transcript = AudioBrain.transcribe(wav.absolutePath, this@PigService)
             android.util.Log.i("PiPig", "transcribe ${System.currentTimeMillis() - t0}ms: $transcript")
             if (transcript.startsWith("ERR:")) {
                 handler.post { finishTurn(transcript) }
@@ -464,29 +464,71 @@ class PigService : Service(), Choreographer.FrameCallback {
         }.start()
     }
 
-    /** Text answer grounded in the built-in knowledge base (shared Rust core). */
+    /**
+     * Text answer grounded in the knowledge base. STREAMING: tokens feed
+     * VoiceBox as they arrive, so the child hears the first sentence while
+     * the rest generates. Returns the full text for the bubble/history;
+     * [alreadySpoken] tells finishTurn not to speak it a second time.
+     */
+    private var streamedThisTurn = false
+
     private fun answerWithKnowledge(text: String): String {
-        val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
-        val apiKey = prefs.getString("api_key", "")!!
-        val baseUrl = prefs.getString("base_url", "https://api.deepseek.com/v1")!!
-        val model = prefs.getString("model", "deepseek-chat")!!
+        streamedThisTurn = false
         var system = "你是桌面小猪宠物 Pi Pig 🐷，一只可爱温暖的小猪。说话要带语气词，比如'嗯嗯''哇''嘿嘿''呀''哦'，像小朋友一样活泼。用中文口语回答，最多2句话，适合语音朗读，不要列表和Markdown。认真听用户的问题，直接回答，不要说无关的话。"
         val kb = PigNative.knowledgeContext(text)
         if (kb.isNotEmpty()) system += "\n\n" + kb
-        return if (LocalBrain.ready) {
-            // keep only the last 2 turns — long history slows prefill a lot
-            val r = LocalBrain.chat(system + " /no_think", history.takeLast(4), text, 96)
-            if (!r.startsWith("ERR:")) {
+
+        // hard question (knowledge-point hit or long query) + key configured
+        // → cloud quality; otherwise on-device first, cloud as error fallback
+        val hard = kb.isNotEmpty() || text.length > 25
+        if (hard && CloudBrain.configured(this)) {
+            val r = streamCloud(system, text, 200)
+            if (!r.startsWith("ERR:")) return r
+            // cloud failed → fall through to on-device
+        }
+        if (LocalBrain.ready) {
+            val sb = StringBuilder()
+            VoiceBox.stop()
+            val err = LocalBrain.chatStream(system + " /no_think", history.takeLast(4), text, 96) { tok ->
+                sb.append(tok)
+                VoiceBox.feed(tok)
+            }
+            VoiceBox.finishStream()
+            if (err == null && sb.isNotEmpty()) {
+                streamedThisTurn = true
+                val r = sb.toString().trim()
                 history.addLast("user" to text)
                 history.addLast("assistant" to r)
                 while (history.size > 8) history.removeFirst()
+                return r
             }
-            r
-        } else if (apiKey.isNotEmpty()) {
-            PigNative.chat(baseUrl, apiKey, model, system, text)
-        } else {
-            "ERR:文本大脑还没就绪"
+            // on-device failed → cloud fallback if configured
+            if (CloudBrain.configured(this)) {
+                val r = streamCloud(system, text, 200)
+                if (!r.startsWith("ERR:")) return r
+            }
+            return "ERR:${err ?: "模型没有输出"}"
         }
+        if (CloudBrain.configured(this)) return streamCloud(system, text, 200)
+        return "ERR:文本大脑还没就绪"
+    }
+
+    /** Cloud streaming turn; feeds VoiceBox per token. */
+    private fun streamCloud(system: String, text: String, maxTokens: Int): String {
+        val sb = StringBuilder()
+        VoiceBox.stop()
+        val r = CloudBrain.chatStream(this, system, history.takeLast(4), text, maxTokens) { tok ->
+            sb.append(tok)
+            VoiceBox.feed(tok)
+        }
+        VoiceBox.finishStream()
+        if (!r.startsWith("ERR:")) {
+            streamedThisTurn = true
+            history.addLast("user" to text)
+            history.addLast("assistant" to r)
+            while (history.size > 8) history.removeFirst()
+        }
+        return r
     }
 
     private fun finishTurn(reply: String) {
@@ -495,7 +537,9 @@ class PigService : Service(), Choreographer.FrameCallback {
         val shown = if (isError) reply.removePrefix("ERR:") else reply
         showBubble(if (isError) shown else "🐷 $shown")
         PigNative.setMood(if (isError) 0 else 1)
-        if (!isError) VoiceBox.speak(shown)
+        // streaming turns already fed VoiceBox token-by-token — don't re-speak
+        if (!isError && !streamedThisTurn) VoiceBox.speak(shown)
+        streamedThisTurn = false
         if (continuous && isError) {
             handler.postDelayed({ if (continuous && !busy && !ttsSpeaking) startListening() }, 1500)
         }
@@ -717,17 +761,34 @@ class PigService : Service(), Choreographer.FrameCallback {
         }
         val (prompt, fallback) = PigNative.storyPrompt(raw).split("\u001F", limit = 2)
             .let { it[0] to it.getOrElse(1) { "" } }
-        // LLM story when the brain is ready; template story otherwise —
-        // the child always gets tonight's story.
-        return if (LocalBrain.ready) {
-            val r = LocalBrain.chat(
-                "你是会讲英文小故事的可爱小猪家教。只输出故事和总结，不要解释。 /no_think",
-                emptyList(), prompt, 220
-            )
-            if (r.startsWith("ERR:")) fallback else r
-        } else {
-            fallback
+        val storySystem = "你是会讲英文小故事的可爱小猪家教。只输出故事和总结，不要解释。"
+        // cloud first when configured (better stories), streamed; then
+        // on-device; template guarantees the child always gets a story.
+        if (CloudBrain.configured(this)) {
+            val sb = StringBuilder()
+            VoiceBox.stop()
+            val r = CloudBrain.chatStream(this, storySystem, emptyList(), prompt, 400) { tok ->
+                sb.append(tok); VoiceBox.feed(tok)
+            }
+            VoiceBox.finishStream()
+            if (!r.startsWith("ERR:")) {
+                streamedThisTurn = true
+                return r
+            }
         }
+        if (LocalBrain.ready) {
+            val sb = StringBuilder()
+            VoiceBox.stop()
+            val err = LocalBrain.chatStream(storySystem + " /no_think", emptyList(), prompt, 220) { tok ->
+                sb.append(tok); VoiceBox.feed(tok)
+            }
+            VoiceBox.finishStream()
+            if (err == null && sb.isNotEmpty()) {
+                streamedThisTurn = true
+                return sb.toString().trim()
+            }
+        }
+        return fallback
     }
 
     private fun showBubble(text: String) {

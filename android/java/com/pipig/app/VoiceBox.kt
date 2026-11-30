@@ -137,8 +137,10 @@ object VoiceBox {
 
     /**
      * Feed a generation chunk; sentences are spoken as soon as they close.
-     * Call [finishStream] when generation ends.
+     * Call [finishStream] when generation ends. Thread-safe: generation runs
+     * on a worker thread while TTS callbacks fire on the engine's thread.
      */
+    @Synchronized
     fun feed(chunk: String) {
         if (!ready || chunk.isEmpty()) return
         buffer.append(chunk)
@@ -160,6 +162,7 @@ object VoiceBox {
     }
 
     /** Generation done: flush the remaining buffer as the final sentence. */
+    @Synchronized
     fun finishStream() {
         val rest = buffer.toString().trim()
         buffer.setLength(0)
@@ -181,12 +184,14 @@ object VoiceBox {
     }
 
     /** One-shot speak (non-streaming path: template answers, bubbles). */
+    @Synchronized
     fun speak(text: String) {
         if (!ready) return
         stop()
         speakNow(clean(text), last = true)
     }
 
+    @Synchronized
     fun stop() {
         pending.clear()
         buffer.setLength(0)

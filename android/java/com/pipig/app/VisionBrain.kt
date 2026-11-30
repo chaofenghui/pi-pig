@@ -33,7 +33,7 @@ import kotlinx.coroutines.runBlocking
  */
 object VisionBrain {
     private const val TAG = "PiPigVision"
-    const val MODEL = "unsloth/Qwen3-VL-2B-Instruct-GGUF"
+    const val MODEL = "unsloth/Qwen3-VL-4B-Instruct-GGUF"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -45,7 +45,7 @@ object VisionBrain {
     val ready: Boolean get() = state == "ready"
 
     fun statusLine(): String = when (state) {
-        "downloading" -> "📥 下载批改视觉模型 $progressPct%（约2GB，仅首次）"
+        "downloading" -> "📥 下载批改视觉模型 $progressPct%（约3GB，仅首次）"
         "loading" -> "⏳ 正在把视觉模型装进 NPU…"
         "ready" -> ""
         "failed" -> "⚠️ 视觉模型不可用"

@@ -31,8 +31,13 @@ import kotlinx.coroutines.runBlocking
  */
 object AudioBrain {
     private const val TAG = "PiPigAudio"
-    // Gemma-4-E2B audio encoder runs on the Hexagon NPU (Qwen3-ASR's encoder
-    // has ops HTP rejects, and GenieX ignores CPU fallback for VLM).
+    // Primary: dedicated Qwen3-ASR (0.6B, Q8_0 + mmproj ~1GB) — the pinned
+    // llama.cpp now has the qwen3a audio projector, so the old "HTP rejects
+    // ASR encoder ops" blocker may be gone. UNVERIFIED on this pad: if load
+    // or first transcription fails we fall back to Gemma automatically.
+    const val ASR_MODEL = "ggml-org/Qwen3-ASR-0.6B-GGUF"
+    const val ASR_PRECISION = "Q8_0"
+    // Fallback: Gemma-4-E2B audio VLM (known-good on HTP, ~4GB).
     const val MODEL = "google/gemma-4-E2B-it-qat-q4_0-gguf"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -40,13 +45,17 @@ object AudioBrain {
     @Volatile var state: String = "uninit"; private set
     @Volatile var detail: String = ""; private set
     @Volatile var progressPct: Int = 0; private set
+    /** which engine is live: "asr" | "gemma" | "" */
+    @Volatile var engineKind: String = ""; private set
     private var vlm: VlmWrapper? = null
     private var starting = false
+    /** ASR failed at runtime once → don't retry it this process lifetime */
+    @Volatile private var asrBroken = false
 
     val ready: Boolean get() = state == "ready"
 
     fun statusLine(): String = when (state) {
-        "downloading" -> "📥 下载语音大脑 $progressPct%（约4GB，仅首次）"
+        "downloading" -> "📥 下载语音大脑 $progressPct%（仅首次）"
         "loading" -> "⏳ 正在把语音模型装进 NPU…"
         "ready" -> "🧠 语音大脑就绪 — 直接对我说话"
         "failed" -> "⚠️ 语音模型不可用：$detail"
@@ -65,43 +74,23 @@ object AudioBrain {
         scope.launch {
             try {
                 GenieXSdk.getInstance().init(app)
-                var paths = runCatching { ModelManagerWrapper.getPaths(MODEL) }.getOrNull()
-                if (paths == null) {
-                    state = "downloading"; progressPct = 0
-                    var pullError: String? = null
-                    ModelManagerWrapper.pullFlow(
-                        ModelPullInput(model_name = MODEL, precision = "Q4_0", hub = hub)
-                    ).collect { ev ->
-                        when (ev) {
-                            is ModelManagerWrapper.PullEvent.Progress -> {
-                                val done = ev.files.sumOf { it.downloaded_bytes }
-                                val total = ev.files.sumOf { it.total_bytes }
-                                if (total > 0) progressPct = ((done * 100) / total).toInt().coerceIn(0, 99)
-                            }
-                            is ModelManagerWrapper.PullEvent.Completed -> { progressPct = 100 }
-                            is ModelManagerWrapper.PullEvent.Error -> { pullError = ev.message }
-                        }
+                // 1. try the dedicated ASR model (small, fast, purpose-built)
+                if (!asrBroken) {
+                    val ok = runCatching { loadModel(app, hub, ASR_MODEL, ASR_PRECISION) }
+                        .onFailure { Log.w(TAG, "ASR load failed, falling back to Gemma", it) }
+                        .isSuccess
+                    if (ok) {
+                        engineKind = "asr"
+                        state = "ready"
+                        Log.i(TAG, "audio engine: Qwen3-ASR")
+                        return@launch
                     }
-                    if (pullError != null) error(pullError!!)
-                    paths = ModelManagerWrapper.getPaths(MODEL)
                 }
-                state = "loading"
-                val p = paths ?: error("模型路径解析失败")
-                val mmproj = p.mmproj_path ?: error("缺少音频编码器 mmproj")
-                vlm = VlmWrapper.builder()
-                    .vlmCreateInput(
-                        VlmCreateInput(
-                            model_path = p.model_path,
-                            mmproj_path = mmproj,
-                            config = ModelConfig(nCtx = 4096),
-                            runtime_id = "llama_cpp",
-                            compute_unit = null, // NPU
-                        )
-                    )
-                    .build()
-                    .getOrThrow()
+                // 2. fallback: Gemma audio VLM (known-good)
+                loadModel(app, hub, MODEL, "Q4_0")
+                engineKind = "gemma"
                 state = "ready"
-                Log.i(TAG, "audio model ready: ${p.model_path}")
+                Log.i(TAG, "audio engine: Gemma fallback")
             } catch (t: Throwable) {
                 Log.e(TAG, "audio brain init failed", t)
                 state = "failed"
@@ -109,6 +98,64 @@ object AudioBrain {
             } finally {
                 starting = false
             }
+        }
+    }
+
+    /** Pull (if needed) + build one VLM; throws on any failure. */
+    private suspend fun loadModel(app: Context, hub: HubSource, model: String, precision: String) {
+        var paths = runCatching { ModelManagerWrapper.getPaths(model) }.getOrNull()
+        if (paths == null) {
+            state = "downloading"; progressPct = 0
+            var pullError: String? = null
+            ModelManagerWrapper.pullFlow(
+                ModelPullInput(model_name = model, precision = precision, hub = hub)
+            ).collect { ev ->
+                when (ev) {
+                    is ModelManagerWrapper.PullEvent.Progress -> {
+                        val done = ev.files.sumOf { it.downloaded_bytes }
+                        val total = ev.files.sumOf { it.total_bytes }
+                        if (total > 0) progressPct = ((done * 100) / total).toInt().coerceIn(0, 99)
+                    }
+                    is ModelManagerWrapper.PullEvent.Completed -> { progressPct = 100 }
+                    is ModelManagerWrapper.PullEvent.Error -> { pullError = ev.message }
+                }
+            }
+            if (pullError != null) error(pullError!!)
+            paths = ModelManagerWrapper.getPaths(model)
+        }
+        state = "loading"
+        val p = paths ?: error("模型路径解析失败")
+        val mmproj = p.mmproj_path ?: error("缺少音频编码器 mmproj")
+        val old = vlm
+        vlm = VlmWrapper.builder()
+            .vlmCreateInput(
+                VlmCreateInput(
+                    model_path = p.model_path,
+                    mmproj_path = mmproj,
+                    config = ModelConfig(nCtx = 4096),
+                    runtime_id = "llama_cpp",
+                    compute_unit = null, // NPU
+                )
+            )
+            .build()
+            .getOrThrow()
+        runCatching { old?.close() }
+    }
+
+    /** Runtime ASR failure → swap to Gemma in the background. */
+    @Synchronized
+    private fun fallbackToGemma(ctx: Context) {
+        if (asrBroken || engineKind != "asr") return
+        asrBroken = true
+        Log.w(TAG, "ASR runtime failure — switching to Gemma")
+        val app = ctx.applicationContext
+        val prefs = app.getSharedPreferences("pipig", Context.MODE_PRIVATE)
+        val zh = java.util.Locale.getDefault().language == "zh"
+        val hub = if (prefs.getString("model_source", if (zh) "ms" else "hf") == "ms") HubSource.MODELSCOPE else HubSource.HUGGINGFACE
+        scope.launch {
+            runCatching { loadModel(app, hub, MODEL, "Q4_0") }
+                .onSuccess { engineKind = "gemma"; state = "ready" }
+                .onFailure { state = "failed"; detail = (it.message ?: "").take(120) }
         }
     }
 
@@ -120,45 +167,53 @@ object AudioBrain {
      *     textbooks/vocab instead of free-associating from raw audio.
      * Returns "ERR:…" on failure, otherwise the spoken reply.
      */
-    fun transcribe(wavPath: String): String {
+    fun transcribe(wavPath: String, ctx: Context? = null): String {
         val engine = vlm ?: return "ERR:语音模型还没就绪"
-        return try {
-            val contents = listOf(
-                VlmContent("audio", wavPath),
-                VlmContent("text", "请把这段中文语音逐字转写为简体中文。只输出说的话本身，不要解释、不要标点以外的任何内容。如果听不清，输出最接近的内容。"),
-            )
-            val msgs = arrayOf(VlmChatMessage("user", contents))
-            val templated = runBlocking {
-                engine.applyChatTemplate(msgs, null, false).getOrThrow()
-            }
-            // greedy decoding for ASR: sampling introduces random homophone
-            // errors; 160 tokens covers ~40 Chinese chars (15s clip max)
-            val cfg = engine.injectMediaPathsToConfig(
-                msgs,
-                GenerationConfig(
-                    maxTokens = 160,
-                    samplerConfig = SamplerConfig(temperature = 0f, topK = 1)
+        val result = run {
+            try {
+                val contents = listOf(
+                    VlmContent("audio", wavPath),
+                    VlmContent("text", "请把这段中文语音逐字转写为简体中文。只输出说的话本身，不要解释、不要标点以外的任何内容。如果听不清，输出最接近的内容。"),
                 )
-            )
-            runBlocking { engine.reset() }
-            val sb = StringBuilder()
-            var err: Throwable? = null
-            runBlocking {
-                engine.generateStreamFlow(templated.formattedText, cfg).collect { r ->
-                    when (r) {
-                        is LlmStreamResult.Token -> sb.append(r.text)
-                        is LlmStreamResult.Error -> err = r.throwable
-                        is LlmStreamResult.Completed -> {}
+                val msgs = arrayOf(VlmChatMessage("user", contents))
+                val templated = runBlocking {
+                    engine.applyChatTemplate(msgs, null, false).getOrThrow()
+                }
+                // greedy decoding for ASR: sampling introduces random homophone
+                // errors; 160 tokens covers ~40 Chinese chars (15s clip max)
+                val cfg = engine.injectMediaPathsToConfig(
+                    msgs,
+                    GenerationConfig(
+                        maxTokens = 160,
+                        samplerConfig = SamplerConfig(temperature = 0f, topK = 1)
+                    )
+                )
+                runBlocking { engine.reset() }
+                val sb = StringBuilder()
+                var err: Throwable? = null
+                runBlocking {
+                    engine.generateStreamFlow(templated.formattedText, cfg).collect { r ->
+                        when (r) {
+                            is LlmStreamResult.Token -> sb.append(r.text)
+                            is LlmStreamResult.Error -> err = r.throwable
+                            is LlmStreamResult.Completed -> {}
+                        }
                     }
                 }
+                err?.let { return@run "ERR:${it.message ?: "转写失败"}" }
+                var text = sb.toString().trim()
+                text = text.replace(Regex("<\\|[^>]*\\|>"), "").trim()
+                if (text.isEmpty()) "ERR:没听清内容" else text
+            } catch (t: Throwable) {
+                "ERR:${t.message ?: t.javaClass.simpleName}"
             }
-            err?.let { return "ERR:${it.message ?: "转写失败"}" }
-            var text = sb.toString().trim()
-            text = text.replace(Regex("<\\|[^>]*\\|>"), "").trim()
-            if (text.isEmpty()) "ERR:没听清内容" else text
-        } catch (t: Throwable) {
-            "ERR:${t.message ?: t.javaClass.simpleName}"
         }
+        // ASR engine failed at runtime (HTP op rejection etc.) → swap to
+        // Gemma so the NEXT turn works; this turn reports the error honestly.
+        if (result.startsWith("ERR:") && engineKind == "asr" && ctx != null) {
+            fallbackToGemma(ctx)
+        }
+        return result
     }
 
     /**
