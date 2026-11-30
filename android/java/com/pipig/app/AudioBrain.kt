@@ -10,6 +10,7 @@ import com.geniex.sdk.bean.HubSource
 import com.geniex.sdk.bean.LlmStreamResult
 import com.geniex.sdk.bean.ModelConfig
 import com.geniex.sdk.bean.ModelPullInput
+import com.geniex.sdk.bean.SamplerConfig
 import com.geniex.sdk.bean.VlmChatMessage
 import com.geniex.sdk.bean.VlmContent
 import com.geniex.sdk.bean.VlmCreateInput
@@ -124,13 +125,21 @@ object AudioBrain {
         return try {
             val contents = listOf(
                 VlmContent("audio", wavPath),
-                VlmContent("text", "转写这段语音为简体中文，只输出转写结果。"),
+                VlmContent("text", "请把这段中文语音逐字转写为简体中文。只输出说的话本身，不要解释、不要标点以外的任何内容。如果听不清，输出最接近的内容。"),
             )
             val msgs = arrayOf(VlmChatMessage("user", contents))
             val templated = runBlocking {
                 engine.applyChatTemplate(msgs, null, false).getOrThrow()
             }
-            val cfg = engine.injectMediaPathsToConfig(msgs, GenerationConfig(maxTokens = 96))
+            // greedy decoding for ASR: sampling introduces random homophone
+            // errors; 160 tokens covers ~40 Chinese chars (15s clip max)
+            val cfg = engine.injectMediaPathsToConfig(
+                msgs,
+                GenerationConfig(
+                    maxTokens = 160,
+                    samplerConfig = SamplerConfig(temperature = 0f, topK = 1)
+                )
+            )
             runBlocking { engine.reset() }
             val sb = StringBuilder()
             var err: Throwable? = null

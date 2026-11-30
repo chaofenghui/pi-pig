@@ -43,7 +43,7 @@ class MicRecorder(private val outFile: File) {
         thread = Thread {
             val buf = ShortArray(sampleRate / 10) // 100ms frames
             val pcm = ArrayList<Short>(sampleRate * 10)
-            // rolling 300ms pre-roll so the first syllable isn't clipped, but
+            // rolling 500ms pre-roll so the first syllable isn't clipped, but
             // leading silence is NOT fed to the audio encoder (it wrecks ASR)
             val preRoll = ArrayDeque<ShortArray>()
             var speechFrames = 0
@@ -52,6 +52,11 @@ class MicRecorder(private val outFile: File) {
             var noiseFloor = 300f
             val maxFrames = 150 // 15s hard cap
             var frames = 0
+            // The tap that starts listening lands in the first ~100ms of audio
+            // as a broadband click. If VAD treats it as speech, the "utterance"
+            // is just the click and ASR outputs garbage. Skip the first 2 frames
+            // for VAD purposes (still keep them in pre-roll for context).
+            val ignoreVadFrames = 2
             while (running && frames < maxFrames) {
                 val n = r.read(buf, 0, buf.size)
                 if (n <= 0) break
@@ -65,12 +70,12 @@ class MicRecorder(private val outFile: File) {
                     // adapt noise floor from quiet frames; speech = 3x floor
                     if (rms < noiseFloor * 2) noiseFloor = noiseFloor * 0.9f + rms * 0.1f
                     preRoll.addLast(frame)
-                    if (preRoll.size > 3) preRoll.removeFirst()
+                    if (preRoll.size > 5) preRoll.removeFirst()
                 } else {
                     for (v in frame) pcm.add(v)
                 }
                 val threshold = maxOf(400f, noiseFloor * 3f)
-                val voiced = rms > threshold
+                val voiced = frames > ignoreVadFrames && rms > threshold
                 if (voiced) {
                     if (!started) {
                         started = true
@@ -79,8 +84,9 @@ class MicRecorder(private val outFile: File) {
                     }
                     speechFrames++; silenceFrames = 0
                 } else if (started) silenceFrames++
-                // stop after 0.5s trailing silence once we've heard speech
-                if (started && silenceFrames >= 5) break
+                // stop after 0.8s trailing silence once we've heard speech —
+                // 0.5s cut natural pauses between Chinese phrases mid-sentence
+                if (started && silenceFrames >= 8) break
                 // stop after 8s if never any speech
                 if (!started && frames >= 80) break
             }
@@ -88,7 +94,8 @@ class MicRecorder(private val outFile: File) {
             try { r.stop() } catch (_: Exception) {}
             r.release()
             record = null
-            if (speechFrames < 3) { onDone(null) } else {
+            // need >= 0.4s of voiced audio; a tap click is ~1 frame
+            if (speechFrames < 4) { onDone(null) } else {
                 normalize(pcm)
                 writeWav(pcm)
                 onDone(outFile)
@@ -97,11 +104,27 @@ class MicRecorder(private val outFile: File) {
     }
 
     /** Peak-normalize to ~73% full scale (cap gain 8x) so quiet speech is loud
-     *  enough for the audio encoder without amplifying pure noise. */
+     *  enough for the audio encoder without amplifying pure noise.
+     *  Also strip leading/trailing near-silence: the encoder wastes capacity
+     *  on dead air and short clips with long tails transcribe poorly. */
     private fun normalize(pcm: ArrayList<Short>) {
+        // trim edges below 2% of peak (keep 100ms padding)
         var peak = 0
         for (v in pcm) { val a = kotlin.math.abs(v.toInt()); if (a > peak) peak = a }
         if (peak < 100) return
+        val edge = (peak * 0.02f).toInt()
+        val pad = sampleRate / 10
+        var first = 0
+        while (first < pcm.size && kotlin.math.abs(pcm[first].toInt()) < edge) first++
+        var last = pcm.size - 1
+        while (last > first && kotlin.math.abs(pcm[last].toInt()) < edge) last--
+        first = (first - pad).coerceAtLeast(0)
+        last = (last + pad).coerceAtMost(pcm.size - 1)
+        if (first > 0 || last < pcm.size - 1) {
+            val trimmed = ArrayList<Short>(last - first + 1)
+            for (i in first..last) trimmed.add(pcm[i])
+            pcm.clear(); pcm.addAll(trimmed)
+        }
         val gain = minOf(24000f / peak, 8f)
         if (gain <= 1.05f) return
         for (i in pcm.indices) {

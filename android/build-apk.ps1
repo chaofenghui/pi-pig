@@ -1,17 +1,18 @@
-# Build Pi Pig APK without Gradle: kotlinc (from Android Studio) + d8 + aapt2.
+﻿# Build Pi Pig APK without Gradle: kotlinc (from Android Studio) + d8 + aapt2.
 # Usage: powershell -ExecutionPolicy Bypass -File android\build-apk.ps1
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path          # ...\pi-agent\android
 $Repo = Split-Path -Parent $Root
-$Sdk = "$env:LOCALAPPDATA\Android\Sdk"
+$Sdk = if ($env:PIPIG_SDK) { $env:PIPIG_SDK } else { "$env:LOCALAPPDATA\Android\Sdk" }
 $BT = "$Sdk\build-tools\35.0.0"
 $Platform = "$Sdk\platforms\android-35\android.jar"
-$Java = "C:\Program Files\Android\Android Studio\jbr\bin\java.exe"
-$env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
+$JavaHome = if ($env:PIPIG_JAVA_HOME) { $env:PIPIG_JAVA_HOME } else { "C:\Program Files\Android\Android Studio\jbr" }
+$Java = "$JavaHome\bin\java.exe"
+$env:JAVA_HOME = $JavaHome
 $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
-$Kotlinc = "C:\Program Files\Android\Android Studio\plugins\Kotlin\kotlinc"
+$Kotlinc = if ($env:PIPIG_KOTLINC) { $env:PIPIG_KOTLINC } else { "C:\Program Files\Android\Android Studio\plugins\Kotlin\kotlinc" }
 $Out = "$Root\build"
-New-Item -ItemType Directory -Force -Path $Out, "$Out\obj", "$Out\apk" | Out-Null
+New-Item -ItemType Directory -Force -Path $Out, "$Out\obj", "$Out\apk", "$Repo\dist" | Out-Null
 
 Write-Host "[1/7] Rust .so" -ForegroundColor Cyan
 $So = "$Root\target\aarch64-linux-android\release\libpi_pig_android.so"
@@ -28,8 +29,12 @@ foreach ($j in @($GxJar, $CoroutinesCore, $CoroutinesAndroid, $StdlibNew, $Annot
     if (-not (Test-Path $j)) { throw "missing $j — download GenieX AAR + deps into tools\geniex first" }
 }
 $env:JAVA_OPTS = "-Xmx1g -Dfile.encoding=UTF-8"
-& "$Kotlinc\bin\kotlinc.bat" "$Root\java\com\pipig\app\PigNative.kt" "$Root\java\com\pipig\app\LocalBrain.kt" "$Root\java\com\pipig\app\AudioBrain.kt" "$Root\java\com\pipig\app\MicRecorder.kt" "$Root\java\com\pipig\app\MainActivity.kt" "$Root\java\com\pipig\app\PigService.kt" `
-    -classpath "$Platform;$Kotlinc\lib\kotlin-stdlib.jar;$GxJar;$CoroutinesCore;$CoroutinesAndroid;$Annotations" -no-stdlib -d "$Out\classes" -jvm-target 17 -nowarn
+# Invoke the compiler jar directly: kotlinc.bat mangles multi-entry -classpath
+# values that contain ';' (each jar after the first is treated as a source file).
+$KotlinCompilerJar = "$Kotlinc\lib\kotlin-compiler.jar"
+& $Java -Xmx1g "-Dfile.encoding=UTF-8" -cp $KotlinCompilerJar org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `
+    "$Root\java\com\pipig\app\PigNative.kt" "$Root\java\com\pipig\app\LocalBrain.kt" "$Root\java\com\pipig\app\AudioBrain.kt" "$Root\java\com\pipig\app\MicRecorder.kt" "$Root\java\com\pipig\app\MainActivity.kt" "$Root\java\com\pipig\app\PigService.kt" `
+    -cp "$Platform;$Kotlinc\lib\kotlin-stdlib.jar;$GxJar;$CoroutinesCore;$CoroutinesAndroid;$Annotations" -no-stdlib -d "$Out\classes" -jvm-target 17 -nowarn
 if ($LASTEXITCODE -ne 0) { throw "kotlinc failed" }
 
 Write-Host "[3/7] d8 (dex)" -ForegroundColor Cyan
@@ -54,7 +59,7 @@ $ResFlags = @()
 Get-ChildItem $CompiledRes -Filter *.flat | ForEach-Object { $ResFlags += @("-R", $_.FullName) }
 & "$BT\aapt2.exe" link -o "$Out\apk\base.apk" -I $Platform --manifest $Manifest `
     -A "$Root\assets" --auto-add-overlay --min-sdk-version 27 --target-sdk-version 34 `
-    --version-code 3 --version-name 0.3.0 @ResFlags
+    --version-code 4 --version-name 0.3.1 @ResFlags
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[5/7] package dex + native lib" -ForegroundColor Cyan
@@ -93,7 +98,7 @@ if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 Write-Host "[7/7] sign" -ForegroundColor Cyan
 $Ks = "$Root\debug.keystore"
 if (-not (Test-Path $Ks)) {
-    & "C:\Program Files\Android\Android Studio\jbr\bin\keytool.exe" -genkeypair -keystore $Ks `
+    & "$JavaHome\bin\keytool.exe" -genkeypair -keystore $Ks `
         -storepass android -keypass android -alias pipig -keyalg RSA -keysize 2048 -validity 10000 `
         -dname "CN=Pi Pig, O=PiPig, C=CN" | Out-Null
 }

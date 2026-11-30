@@ -51,9 +51,15 @@ class PigService : Service(), Choreographer.FrameCallback {
     private var screenH = 2400
     private var frameBuf: ByteBuffer? = null
     private var bitmap: android.graphics.Bitmap? = null
-    private var bitmapBound = false  // setImageBitmap only once, then invalidate()
-    // double-buffer: render into the back bitmap while the front one is on screen
-    private var backBitmap: android.graphics.Bitmap? = null
+    // ONE bitmap, bound to the ImageView once. Pixels are rewritten in place
+    // each frame and the view is invalidated — no drawable churn, no flicker.
+    // (The old front/back swap rebound a different Bitmap every frame, which
+    // reallocates the BitmapDrawable 60×/s and forces relayout each time.)
+    private var bitmapBound = false
+    // TTS playback state — continuous mode must not re-open the mic while the
+    // pig is still speaking, or it records its own voice
+    @Volatile private var ttsSpeaking = false
+    private var ttsWatchdog: Runnable? = null
     private var lastWindowX = Int.MIN_VALUE
     private var lastWindowY = Int.MIN_VALUE
     private var lastWindowUpdate = 0L
@@ -102,6 +108,21 @@ class PigService : Service(), Choreographer.FrameCallback {
                 // cute kid voice: higher pitch, slightly faster
                 tts?.setPitch(1.6f)
                 tts?.setSpeechRate(1.1f)
+                tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        ttsSpeaking = true
+                        handler.post { ttsWatchdog?.let { handler.removeCallbacks(it) } }
+                    }
+                    override fun onDone(utteranceId: String?) {
+                        ttsSpeaking = false
+                        handler.post { maybeRearm() }
+                    }
+                    @Deprecated("deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        ttsSpeaking = false
+                        handler.post { maybeRearm() }
+                    }
+                })
             }
         }
 
@@ -144,7 +165,8 @@ class PigService : Service(), Choreographer.FrameCallback {
             }
             setPadding((14 * d).toInt(), (9 * d).toInt(), (14 * d).toInt(), (9 * d).toInt())
             maxWidth = (260 * d).toInt()
-            elevation = 4f * d
+            // no elevation: it forces an extra outline/shadow layer on every
+            // window recomposite — one more thing that can flash on MagicOS
         }
         overlay.addView(bubble)
         overlay.addView(pigView)
@@ -168,8 +190,14 @@ class PigService : Service(), Choreographer.FrameCallback {
         params.gravity = Gravity.TOP or Gravity.START
 
         // Tiny window sized to the pig + bubble headroom, moved as the pig walks.
-        // Touches outside it never reach us. Headroom is measured from the real
-        // bubble height each frame so long replies never clip or leave a box.
+        // Touches outside it never reach us.
+        //
+        // FLICKER FIX: the window geometry must NOT depend on the bubble's
+        // visibility. The window always reserves the headroom above the pig and
+        // its top-left is fixed relative to the pig; only the bubble's own
+        // layout inside the window changes. Previously every bubble show/hide
+        // resized/moved the window (a binder IPC + full recomposite), which on
+        // MagicOS made the whole overlay flash.
         bubbleHeadroom = (150 * resources.displayMetrics.density).toInt()
         params.width = PigNative.pigW()
         params.height = PigNative.pigH() + bubbleHeadroom
@@ -179,6 +207,8 @@ class PigService : Service(), Choreographer.FrameCallback {
         pigView.setOnTouchListener { _, ev -> onTouchPig(ev) }
         wm.addView(overlay, params)
     }
+
+    private fun bubbleMaxWidth(): Int = (260 * resources.displayMetrics.density).toInt()
 
     private fun onTouchPig(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
@@ -201,7 +231,7 @@ class PigService : Service(), Choreographer.FrameCallback {
                     if (now - lastTap < 350) {
                         continuous = !continuous
                         showBubble(if (continuous) "🎧 持续对话开 — 直接说话" else "🔇 持续对话关")
-                        if (continuous && !listening && !busy) startListening()
+                        if (continuous && !listening && !busy && !ttsSpeaking) startListening()
                     } else {
                         val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
                         val hasCloud = prefs.getString("api_key", "")!!.isNotEmpty()
@@ -224,38 +254,57 @@ class PigService : Service(), Choreographer.FrameCallback {
         val w = PigNative.pigW()
         val h = PigNative.pigH()
         if (rgba.isNotEmpty() && w > 0 && h > 0) {
-            // Double-buffer: write pixels into the BACK bitmap, then swap.
-            // The ImageView always holds a complete, immutable-at-display frame
-            // — no torn reads, no flicker from copyPixelsFromBuffer on the live bitmap.
-            val back = backBitmap?.takeIf { it.width == w && it.height == h }
-                ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also { backBitmap = it }
+            // Single stable bitmap: copy the new frame into it, then invalidate.
+            // The ImageView keeps the same drawable forever — the GPU surface
+            // never sees a torn or half-updated frame because copyPixelsFromBuffer
+            // completes before invalidate() schedules the next draw.
+            val bmp = bitmap?.takeIf { it.width == w && it.height == h }
+                ?: android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888).also {
+                    bitmap = it
+                    bitmapBound = false
+                }
             val buf = frameBuf?.takeIf { it.capacity() == rgba.size } ?: ByteBuffer.allocate(rgba.size).also { frameBuf = it }
             buf.clear(); buf.put(rgba); buf.rewind()
-            back.copyPixelsFromBuffer(buf)
-            // swap front/back
-            val tmp = bitmap; bitmap = back; backBitmap = tmp
-            pigView.setImageBitmap(bitmap)
-            pigView.layout(0, bubbleHeadroom, w, bubbleHeadroom + h)
-            // size the bubble to its content, bottom-anchored just above the pig
-            if (bubble.visibility == View.VISIBLE) {
-                bubble.measure(
-                    View.MeasureSpec.makeMeasureSpec(params.width, View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(bubbleHeadroom, View.MeasureSpec.AT_MOST)
-                )
-                val bw = bubble.measuredWidth.coerceAtLeast(1)
-                val bh = bubble.measuredHeight.coerceAtLeast(1)
-                bubble.layout(0, bubbleHeadroom - bh - 6, bw, bubbleHeadroom - 6)
+            bmp.copyPixelsFromBuffer(buf)
+            if (!bitmapBound) {
+                pigView.setImageBitmap(bmp)
+                bitmapBound = true
+            } else {
+                pigView.invalidate()
             }
+            // The pig ALWAYS sits at y = bubbleHeadroom inside the window; the
+            // window itself is positioned at pigY - bubbleHeadroom. This offset
+            // is constant — it must never depend on bubble visibility.
+            pigView.layout(0, bubbleHeadroom, w, bubbleHeadroom + h)
         }
-        // Move the window with the pig — but THROTTLE to ~20fps and only when
-        // the position actually changed by >=2px. updateViewLayout is a binder
-        // IPC that recomposites the whole overlay; at 60fps it causes flicker.
+        // Bubble: measure only when visible; grow the window width if a long
+        // reply needs more room, but never move the window's top-left because
+        // of the bubble — that is what made the pig flash on every message.
+        val bubbleVisible = bubble.visibility == View.VISIBLE
+        var bw = 0; var bh = 0
+        if (bubbleVisible) {
+            bubble.measure(
+                View.MeasureSpec.makeMeasureSpec(bubbleMaxWidth(), View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(bubbleHeadroom, View.MeasureSpec.AT_MOST)
+            )
+            bw = bubble.measuredWidth.coerceAtLeast(1)
+            bh = bubble.measuredHeight.coerceAtLeast(1)
+            bubble.layout(0, bubbleHeadroom - bh - 6, bw, bubbleHeadroom - 6)
+        }
+        // Move the window with the pig — THROTTLE to ~20fps and only when the
+        // position actually changed by >=2px. Width grows only while a wide
+        // bubble is visible (the pig stays anchored at x=0, so it never jumps);
+        // bubble show/hide never changes the window's position or height.
         val nx = PigNative.pigX()
         val ny = PigNative.pigY() - bubbleHeadroom
+        val nw = maxOf(w, if (bubbleVisible) bw else 0)
         val now = android.os.SystemClock.uptimeMillis()
-        if ((abs(nx - lastWindowX) >= 2 || abs(ny - lastWindowY) >= 2) && now - lastWindowUpdate >= 50) {
+        val moved = abs(nx - lastWindowX) >= 2 || abs(ny - lastWindowY) >= 2
+        val resized = nw != params.width
+        if ((moved || resized) && now - lastWindowUpdate >= 50) {
             lastWindowX = nx; lastWindowY = ny; lastWindowUpdate = now
             params.x = nx; params.y = ny
+            params.width = nw
             try { wm.updateViewLayout(overlay, params) } catch (_: Exception) {}
         }
         Choreographer.getInstance().postFrameCallback(this)
@@ -268,7 +317,7 @@ class PigService : Service(), Choreographer.FrameCallback {
     private var mic: MicRecorder? = null
 
     private fun startListening() {
-        if (listening || busy) return
+        if (listening || busy || ttsSpeaking) return
         if (AudioBrain.ready) {
             startMicListening()
             return
@@ -305,7 +354,7 @@ class PigService : Service(), Choreographer.FrameCallback {
                 if (file == null) {
                     PigNative.setMood(0)
                     showBubble("😶 没听到声音，再点我说话")
-                    if (continuous) handler.postDelayed({ startListening() }, 800)
+                    if (continuous) handler.postDelayed({ if (continuous && !busy && !ttsSpeaking) startListening() }, 800)
                 } else {
                     handleAudio(file)
                 }
@@ -366,11 +415,35 @@ class PigService : Service(), Choreographer.FrameCallback {
         val shown = if (isError) reply.removePrefix("ERR:") else reply
         showBubble(if (isError) shown else "🐷 $shown")
         PigNative.setMood(if (isError) 0 else 1)
-        if (!isError) tts?.speak(shown, TextToSpeech.QUEUE_FLUSH, null, "reply")
-        if (continuous) {
-            val delay = if (isError) 1500L else (shown.length * 180L).coerceIn(2000L, 20000L)
-            handler.postDelayed({ if (continuous && !busy) startListening() }, delay)
+        if (!isError) {
+            ttsSpeaking = true
+            tts?.speak(shown, TextToSpeech.QUEUE_FLUSH, null, "reply")
+            // safety net: if the TTS engine never fires onDone/onError, don't
+            // wedge continuous mode forever
+            ttsWatchdog?.let { handler.removeCallbacks(it) }
+            val wd = Runnable {
+                ttsSpeaking = false
+                maybeRearm()
+            }
+            ttsWatchdog = wd
+            handler.postDelayed(wd, (shown.length * 220L).coerceIn(3000L, 25000L))
         }
+        if (continuous) {
+            if (isError) {
+                handler.postDelayed({ if (continuous && !busy && !ttsSpeaking) startListening() }, 1500)
+            } else {
+                // re-arm from the TTS onDone callback (maybeRearm), not a blind
+                // timer — a fixed delay either cuts the reply short or records
+                // the pig's own voice
+                handler.postDelayed({ maybeRearm() }, (shown.length * 220L).coerceIn(3000L, 25000L))
+            }
+        }
+    }
+
+    /** Re-open the mic in continuous mode, but only after TTS has finished. */
+    private fun maybeRearm() {
+        if (!continuous || busy || listening || ttsSpeaking) return
+        handler.postDelayed({ if (continuous && !busy && !listening && !ttsSpeaking) startListening() }, 400)
     }
 
     private fun stopListening() {
@@ -405,7 +478,7 @@ class PigService : Service(), Choreographer.FrameCallback {
                 android.util.Log.i("PiPig", "onResults: $text")
                 if (text.isNullOrBlank()) {
                     showBubble("😶 没听清，再说一遍？")
-                    if (continuous) handler.postDelayed({ startListening() }, 600)
+                    if (continuous) handler.postDelayed({ if (continuous && !busy && !ttsSpeaking) startListening() }, 600)
                 } else {
                     handleUtterance(text)
                 }
@@ -425,7 +498,7 @@ class PigService : Service(), Choreographer.FrameCallback {
                 }
                 if (msg != null) showBubble(msg)
                 if (continuous && error != SpeechRecognizer.ERROR_CLIENT) {
-                    handler.postDelayed({ startListening() }, 1500)
+                    handler.postDelayed({ if (continuous && !busy && !ttsSpeaking) startListening() }, 1500)
                 }
             }
             override fun onReadyForSpeech(params: Bundle?) {}
@@ -471,28 +544,13 @@ class PigService : Service(), Choreographer.FrameCallback {
             } else {
                 "ERR:" + LocalBrain.statusLine().ifEmpty { "端侧大脑启动中，稍等一下再点我" }
             }
-            handler.post {
-                busy = false
-                val isError = reply.startsWith("ERR:")
-                val shown = if (isError) reply.removePrefix("ERR:") else reply
-                showBubble(if (isError) shown else "🐷 $shown")
-                PigNative.setMood(if (isError) 0 else 1)
-                if (!isError) {
-                    tts?.speak(shown, TextToSpeech.QUEUE_FLUSH, null, "reply")
-                }
-                if (continuous) {
-                    // re-arm after speech finishes (rough estimate: 180ms/char)
-                    val delay = if (isError) 1500L else (shown.length * 180L).coerceIn(2000L, 20000L)
-                    handler.postDelayed({ if (continuous && !busy) startListening() }, delay)
-                }
-            }
+            handler.post { finishTurn(reply) }
         }.start()
     }
 
     private fun showBubble(text: String) {
         bubble.text = text
         bubble.visibility = View.VISIBLE
-        bubble.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
         handler.removeCallbacksAndMessages(BUBBLE_TOKEN)
         handler.postAtTime({ bubble.visibility = View.GONE }, BUBBLE_TOKEN, android.os.SystemClock.uptimeMillis() + 12000)
     }
