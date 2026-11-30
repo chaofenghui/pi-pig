@@ -22,6 +22,50 @@ object PigNative {
     /** (Re)load knowledge JSON from this dir; missing/corrupt files fall back to built-in. */
     external fun reloadKnowledge(dir: String)
 
+    // ── intent routing + word book (Rust core, sub-millisecond) ──
+    object IntentMsg {
+        const val LOOKUP = "lookup"
+        const val QUIZ = "quiz"
+        const val STORY = "story"
+        const val DATETIME = "datetime"
+        const val CHAT = "chat"
+    }
+
+    /** "lookup|word", "quiz|level", "story", "datetime", "chat" */
+    external fun classify(text: String): String
+    /** Template answer for a word ("" if unknown) — no LLM. */
+    external fun lookupWord(word: String): String
+    /** "word|meaning" for a quiz turn ("" if none). */
+    external fun quizWord(level: String): String
+    /** Grade a guess (partial match counts). */
+    external fun checkQuizAnswer(word: String, guess: String): Boolean
+    /** Record into the SM-2 word book and persist. */
+    external fun recordQuizResult(word: String, correct: Boolean)
+    /** "word|meaning;…" top-N stubborn words. */
+    external fun storyWords(n: Int): String
+    /** "prompt\u001Ffallback" for the daily story. */
+    external fun storyPrompt(words: String): String
+
+    /** Parsed classify() result. */
+    sealed class Intent {
+        data class LookupWord(val word: String) : Intent()
+        data class StartQuiz(val level: String?) : Intent()
+        object DailyStory : Intent()
+        object DateTime : Intent()
+        object Chat : Intent()
+    }
+
+    fun parseIntent(raw: String): Intent {
+        val parts = raw.split("|", limit = 2)
+        return when (parts[0]) {
+            IntentMsg.LOOKUP -> Intent.LookupWord(parts.getOrElse(1) { "" })
+            IntentMsg.QUIZ -> Intent.StartQuiz(parts.getOrNull(1)?.ifEmpty { null })
+            IntentMsg.STORY -> Intent.DailyStory
+            IntentMsg.DATETIME -> Intent.DateTime
+            else -> Intent.Chat
+        }
+    }
+
     fun loadAssets(ctx: Context) {
         fun read(name: String): ByteArray = ctx.assets.open("frames/$name.png").use { it.readBytes() }
         loadFrames(read("idle"), read("blink"), read("tilt_l"), read("tilt_r"), read("squash"))

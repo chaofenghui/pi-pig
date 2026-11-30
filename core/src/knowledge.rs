@@ -82,6 +82,20 @@ impl KnowledgeBase {
         Self { vocab, textbooks, word_index }
     }
 
+    /// Exact word lookup (case-insensitive). O(1) via the index.
+    pub fn find_word(&self, word: &str) -> Option<&VocabWord> {
+        self.word_index.get(&word.to_lowercase()).map(|&i| &self.vocab[i])
+    }
+
+    /// Reverse lookup: first vocab word whose meaning contains `cjk`.
+    /// Scans meanings only — 8k entries, still sub-millisecond.
+    pub fn find_by_meaning(&self, cjk: &str) -> Option<&VocabWord> {
+        if cjk.chars().count() < 2 {
+            return None;
+        }
+        self.vocab.iter().find(|w| w.meaning.contains(cjk))
+    }
+
     /// Get vocab words for a specific level
     pub fn vocab_by_level(&self, level: &str) -> Vec<&VocabWord> {
         self.vocab.iter().filter(|w| w.level == level).collect()

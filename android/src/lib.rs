@@ -13,13 +13,19 @@
 //! thread via `nativeChat`, never on the UI thread.
 
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jbyteArray, jint, jlong, jstring};
+use jni::sys::{jbyteArray, jint, jboolean, jstring};
 use jni::JNIEnv;
+use pi_pig_core::router::{classify, story_prompt, Intent, WordBook};
 use pi_pig_core::{KnowledgeBase, Pig, PigMood};
 use std::sync::Mutex;
 
 static PIG: Mutex<Option<Pig>> = Mutex::new(None);
 static KB: Mutex<Option<KnowledgeBase>> = Mutex::new(None);
+static BOOK: Mutex<Option<WordBook>> = Mutex::new(None);
+/// (word, meaning) of a pending quiz turn, set by quiz_word
+static PENDING: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// dir where the word book persists (set at reload time)
+static BOOK_DIR: Mutex<String> = Mutex::new(String::new());
 
 fn kb_context(query: &str) -> String {
     let mut guard = KB.lock().unwrap();
@@ -45,6 +51,178 @@ pub extern "system" fn Java_com_pipig_app_PigNative_reloadKnowledge(
     };
     log(&format!("knowledge loaded: {} words, {} entries (dir={})", kb.vocab.len(), kb.textbooks.len(), dir));
     *KB.lock().unwrap() = Some(kb);
+    // the word book lives next to the knowledge files
+    let book_path = format!("{}/book.json", dir.trim_end_matches('/'));
+    *BOOK_DIR.lock().unwrap() = book_path.clone();
+    let book = if dir.is_empty() { WordBook::default() } else { WordBook::load(&book_path) };
+    log(&format!("word book: {} tracked words", book.words.len()));
+    *BOOK.lock().unwrap() = Some(book);
+}
+
+// ── intent routing (all sub-millisecond, no LLM) ──
+
+/// Serialized intent for Kotlin: "lookup|word", "quiz|level", "story",
+/// "datetime", "chat".
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_classify(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) -> jstring {
+    let t: String = env.get_string(&text).map(|v| v.into()).unwrap_or_default();
+    let kb = KB.lock().unwrap();
+    let fallback = KnowledgeBase::new();
+    let kb = kb.as_ref().unwrap_or(&fallback);
+    let out = match classify(&t, kb) {
+        Intent::LookupWord { word } => format!("lookup|{}", word),
+        Intent::StartQuiz { level } => format!("quiz|{}", level.unwrap_or_default()),
+        Intent::DailyStory => "story".into(),
+        Intent::DateTime => "datetime".into(),
+        Intent::Knowledge => "chat".into(), // knowledge questions ride the chat path (KB context)
+        Intent::Chat => "chat".into(),
+    };
+    env.new_string(out).unwrap().into_raw()
+}
+
+/// Template answer for a vocab word — no LLM, instant.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_lookupWord(
+    mut env: JNIEnv,
+    _class: JClass,
+    word: JString,
+) -> jstring {
+    let w: String = env.get_string(&word).map(|v| v.into()).unwrap_or_default();
+    let kb = KB.lock().unwrap();
+    let fallback = KnowledgeBase::new();
+    let kb = kb.as_ref().unwrap_or(&fallback);
+    let out = kb.find_word(&w).map(|v| {
+        let phone = if v.phonetic.is_empty() { String::new() } else { format!(" {}", v.phonetic) };
+        let example = if v.example.is_empty() { String::new() } else { format!("\n例句：{}", v.example) };
+        format!("📖 {}{} {}（{}）{}", v.word, phone, v.meaning, v.level, example)
+    }).unwrap_or_default();
+    env.new_string(out).unwrap().into_raw()
+}
+
+/// Pick a quiz word for a level; due (mistaken) words come first so the
+/// child revisits what they got wrong. Returns "word|meaning" or "".
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_quizWord(
+    mut env: JNIEnv,
+    _class: JClass,
+    level: JString,
+) -> jstring {
+    let lvl: String = env.get_string(&level).map(|v| v.into()).unwrap_or_default();
+    let kb = KB.lock().unwrap();
+    let fallback = KnowledgeBase::new();
+    let kb = kb.as_ref().unwrap_or(&fallback);
+    let book = BOOK.lock().unwrap();
+    let book = book.as_ref();
+
+    // 1. due mistaken words of this level (or any level if none for this one)
+    let due: Vec<String> = book
+        .map(|b| b.due_words(true).into_iter().map(|p| p.word.clone()).collect())
+        .unwrap_or_default();
+    for word in &due {
+        if let Some(w) = kb.find_word(word) {
+            if lvl.is_empty() || w.level == lvl {
+                let out = format!("{}|{}", w.word, w.meaning);
+                *PENDING.lock().unwrap() = Some((w.word.clone(), w.meaning.clone()));
+                return env.new_string(out).unwrap().into_raw();
+            }
+        }
+    }
+    // 2. fresh random word of the level
+    let (word, meaning) = match kb.random_quiz(if lvl.is_empty() { "小学" } else { lvl.as_str() }) {
+        Some(p) => p,
+        None => return env.new_string("").unwrap().into_raw(),
+    };
+    *PENDING.lock().unwrap() = Some((word.clone(), meaning.clone()));
+    env.new_string(format!("{}|{}", word, meaning)).unwrap().into_raw()
+}
+
+/// Grade a guess against the pending quiz word (partial match counts).
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_checkQuizAnswer(
+    mut env: JNIEnv,
+    _class: JClass,
+    word: JString,
+    guess: JString,
+) -> jboolean {
+    let w: String = env.get_string(&word).map(|v| v.into()).unwrap_or_default();
+    let g: String = env.get_string(&guess).map(|v| v.into()).unwrap_or_default();
+    let kb = KB.lock().unwrap();
+    let fallback = KnowledgeBase::new();
+    let kb = kb.as_ref().unwrap_or(&fallback);
+    let meaning = kb.find_word(&w).map(|v| v.meaning.clone()).unwrap_or_default();
+    let norm = |s: &str| s.trim().to_lowercase().replace(['\u{3000}', ' '], "");
+    let guess = norm(&g);
+    let answer = norm(&meaning);
+    let correct = !guess.is_empty()
+        && (guess == answer || answer.contains(&guess) || guess.contains(&answer));
+    correct as jboolean
+}
+
+/// Record the quiz result into the SM-2 word book and persist it.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_recordQuizResult(
+    mut _env: JNIEnv,
+    _class: JClass,
+    word: JString,
+    correct: jboolean,
+) {
+    let w: String = _env.get_string(&word).map(|v| v.into()).unwrap_or_default();
+    let kb = KB.lock().unwrap();
+    let fallback = KnowledgeBase::new();
+    let kb = kb.as_ref().unwrap_or(&fallback);
+    let Some(vw) = kb.find_word(&w).cloned() else { return };
+    let quality: u32 = if correct != 0 { 2 } else { 0 };
+    let mut book = BOOK.lock().unwrap();
+    let b = book.get_or_insert_with(WordBook::default);
+    b.record(&vw, quality);
+    let path = BOOK_DIR.lock().unwrap().clone();
+    if !path.is_empty() {
+        b.save(&path);
+    }
+}
+
+/// N most stubborn words for the daily story: "word|meaning;word|meaning…"
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_storyWords(
+    mut env: JNIEnv,
+    _class: JClass,
+    n: jint,
+) -> jstring {
+    let book = BOOK.lock().unwrap();
+    let words: Vec<String> = book
+        .as_ref()
+        .map(|b| b.story_words(n.max(1) as usize).into_iter().map(|p| format!("{}|{}", p.word, p.meaning)).collect())
+        .unwrap_or_default();
+    env.new_string(words.join(";")).unwrap().into_raw()
+}
+
+/// (llm_prompt, fallback_story) for the mistake-word story, "\u{1F}"-joined.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_storyPrompt(
+    mut env: JNIEnv,
+    _class: JClass,
+    words: JString,
+) -> jstring {
+    let ws: String = env.get_string(&words).map(|v| v.into()).unwrap_or_default();
+    let parsed: Vec<pi_pig_core::router::WordProgress> = ws
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let mut it = s.splitn(2, '|');
+            let word = it.next().unwrap_or("").to_string();
+            let meaning = it.next().unwrap_or("").to_string();
+            pi_pig_core::router::WordProgress {
+                word, meaning,
+                level: String::new(), ef: 2.5, reps: 0, due_day: 0, wrong: 1,
+            }
+        })
+        .collect();
+    let (prompt, fallback) = story_prompt(&parsed);
+    env.new_string(format!("{}\u{1F}{}", prompt, fallback)).unwrap().into_raw()
 }
 /// Decoded RGBA frames: (name, width, height, bytes). Mirrored variants are
 /// produced at load time so the pig can face left without a canvas transform.

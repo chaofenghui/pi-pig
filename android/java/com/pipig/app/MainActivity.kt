@@ -77,6 +77,52 @@ class MainActivity : Activity() {
             }
         })
 
+        // Voice picker: the engine's Chinese voices, with a preview button.
+        // Naturalness matters most for a tutor — let the child pick the one
+        // they like listening to.
+        root.addView(TextView(this).apply {
+            text = "🎙 讲解声音（选一个孩子爱听的）"
+            textSize = 13f
+            setPadding(0, pad, 0, 0)
+        })
+        val voiceGroup = android.widget.RadioGroup(this)
+        val voiceRbs = mutableListOf<android.widget.RadioButton>()
+        fun rebuildVoiceGroup() {
+            voiceGroup.removeAllViews()
+            voiceRbs.clear()
+            val opts = VoiceBox.voiceOptions()
+            if (opts.isEmpty()) {
+                root.addView(TextView(this).apply {
+                    text = "（当前引擎没有可选音色，用默认声音）"
+                    textSize = 12f
+                })
+                return
+            }
+            for ((name, label) in opts) {
+                val rb = android.widget.RadioButton(this).apply {
+                    text = label.ifEmpty { name }
+                    tag = name
+                    isChecked = name == VoiceBox.currentVoice()
+                }
+                rb.setOnCheckedChangeListener { _, checked ->
+                    if (checked) VoiceBox.setVoice(this@MainActivity, name)
+                }
+                voiceGroup.addView(rb)
+                voiceRbs.add(rb)
+            }
+        }
+        rebuildVoiceGroup()
+        root.addView(voiceGroup)
+        root.addView(Button(this).apply {
+            text = "🔊 试听这个声音"
+            setOnClickListener {
+                VoiceBox.speak("你好呀！我是小猪皮皮，以后每天由我给你讲错词小故事哦。")
+            }
+        })
+
+        // VoiceBox needs the TTS engine for the picker; init early in the UI
+        VoiceBox.init(this) { runOnUiThread { rebuildVoiceGroup() } }
+
         // Knowledge base status + manual update (auto-check runs daily in the
         // service; this button forces an immediate pull from the repo).
         val kbStatus = TextView(this).apply {

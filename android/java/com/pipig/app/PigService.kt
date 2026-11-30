@@ -14,7 +14,6 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.speech.tts.TextToSpeech
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
@@ -42,7 +41,6 @@ class PigService : Service(), Choreographer.FrameCallback {
     private lateinit var bubble: TextView
     private lateinit var params: WindowManager.LayoutParams
     private val handler = Handler(Looper.getMainLooper())
-    private var tts: TextToSpeech? = null
     private var recognizer: SpeechRecognizer? = null
     private var listening = false
     private var continuous = false
@@ -59,7 +57,6 @@ class PigService : Service(), Choreographer.FrameCallback {
     // TTS playback state — continuous mode must not re-open the mic while the
     // pig is still speaking, or it records its own voice
     @Volatile private var ttsSpeaking = false
-    private var ttsWatchdog: Runnable? = null
     private var lastWindowX = Int.MIN_VALUE
     private var lastWindowY = Int.MIN_VALUE
     private var lastWindowUpdate = 0L
@@ -105,29 +102,27 @@ class PigService : Service(), Choreographer.FrameCallback {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         buildOverlay()
 
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                tts?.language = java.util.Locale.CHINESE
-                // cute kid voice: higher pitch, slightly faster
-                tts?.setPitch(1.6f)
-                tts?.setSpeechRate(1.1f)
-                tts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                        ttsSpeaking = true
-                        handler.post { ttsWatchdog?.let { handler.removeCallbacks(it) } }
-                    }
-                    override fun onDone(utteranceId: String?) {
-                        ttsSpeaking = false
-                        handler.post { maybeRearm() }
-                    }
-                    @Deprecated("deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                        ttsSpeaking = false
-                        handler.post { maybeRearm() }
-                    }
-                })
-            }
+        // VoiceBox owns TTS from now on: streaming sentence-by-sentence,
+        // selectable voices. The service only tracks "is speaking" for the
+        // continuous-mode re-arm logic.
+        VoiceBox.init(this) {
+            handler.postDelayed({
+                ttsSpeaking = VoiceBox.isSpeaking
+                maybeRearm()
+            }, 50)
         }
+        // poll speaking state: VoiceBox callbacks are per-utterance; a light
+        // poll keeps continuous mode in sync without a callback web
+        handler.post(object : Runnable {
+            override fun run() {
+                val s = VoiceBox.isSpeaking
+                if (s != ttsSpeaking) {
+                    ttsSpeaking = s
+                    if (!s) maybeRearm()
+                }
+                handler.postDelayed(this, 250)
+            }
+        })
 
         // On-device brains (GenieX / Hexagon NPU). Download once, then offline.
         // AudioBrain (Gemma) hears speech directly; LocalBrain (Qwen) is text fallback.
@@ -418,29 +413,12 @@ class PigService : Service(), Choreographer.FrameCallback {
         val shown = if (isError) reply.removePrefix("ERR:") else reply
         showBubble(if (isError) shown else "🐷 $shown")
         PigNative.setMood(if (isError) 0 else 1)
-        if (!isError) {
-            ttsSpeaking = true
-            tts?.speak(shown, TextToSpeech.QUEUE_FLUSH, null, "reply")
-            // safety net: if the TTS engine never fires onDone/onError, don't
-            // wedge continuous mode forever
-            ttsWatchdog?.let { handler.removeCallbacks(it) }
-            val wd = Runnable {
-                ttsSpeaking = false
-                maybeRearm()
-            }
-            ttsWatchdog = wd
-            handler.postDelayed(wd, (shown.length * 220L).coerceIn(3000L, 25000L))
+        if (!isError) VoiceBox.speak(shown)
+        if (continuous && isError) {
+            handler.postDelayed({ if (continuous && !busy && !ttsSpeaking) startListening() }, 1500)
         }
-        if (continuous) {
-            if (isError) {
-                handler.postDelayed({ if (continuous && !busy && !ttsSpeaking) startListening() }, 1500)
-            } else {
-                // re-arm from the TTS onDone callback (maybeRearm), not a blind
-                // timer — a fixed delay either cuts the reply short or records
-                // the pig's own voice
-                handler.postDelayed({ maybeRearm() }, (shown.length * 220L).coerceIn(3000L, 25000L))
-            }
-        }
+        // normal turns re-arm from the VoiceBox speaking-state poll (250ms)
+        // once the last sentence finishes — no blind timers.
     }
 
     /** Re-open the mic in continuous mode, but only after TTS has finished. */
@@ -523,32 +501,99 @@ class PigService : Service(), Choreographer.FrameCallback {
     }
 
     private fun handleUtterance(text: String) {
+        handleTranscript(text)
+    }
+
+    /** Unified turn handler: route the intent first, only hit the LLM when needed. */
+    private fun handleTranscript(text: String) {
         busy = true
         PigNative.setMood(2)
         showBubble("🤔 $text")
-        val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
-        val baseUrl = prefs.getString("base_url", "https://api.deepseek.com/v1")!!
-        val apiKey = prefs.getString("api_key", "")!!
-        val model = prefs.getString("model", "deepseek-chat")!!
-        val system = "你是一只可爱的桌面小猪宠物 Pi Pig 🐷，聪明幽默温暖。回答要简短口语化（1-3句），适合语音朗读，不要用列表和Markdown。始终用中文回答。" +
-            if (LocalBrain.ready) " /no_think" else ""
-        val useLocal = LocalBrain.ready
         Thread {
-            val reply = if (useLocal) {
-                val r = LocalBrain.chat(system, history.toList(), text)
-                if (!r.startsWith("ERR:")) {
-                    history.addLast("user" to text)
-                    history.addLast("assistant" to r)
-                    while (history.size > 8) history.removeFirst()
-                }
-                r
-            } else if (apiKey.isNotEmpty()) {
-                PigNative.chat(baseUrl, apiKey, model, system, text)
-            } else {
-                "ERR:" + LocalBrain.statusLine().ifEmpty { "端侧大脑启动中，稍等一下再点我" }
-            }
+            // quiz answer grading takes priority over routing — a bare
+            // "苹果" while a quiz is pending is a guess, not a lookup
+            val quizReply = pendingQuiz?.let { gradeQuiz(text) }
+            val reply = quizReply ?: routeAndAnswer(text)
             handler.post { finishTurn(reply) }
         }.start()
+    }
+
+    /**
+     * Intent routing (Rust core, <0.1ms) → fast paths never call the LLM:
+     *  - LookupWord  → vocab entry, template answer, millisecond response
+     *  - StartQuiz   → quiz turn + answer grading + SM-2 word book
+     *  - DailyStory  → mistake-word story (LLM if ready, template fallback)
+     *  - DateTime    → local clock answer
+     *  - "换声音"    → cycle TTS voice
+     *  - Chat/Knowledge → LLM with knowledge-base context (streamed)
+     */
+    private fun routeAndAnswer(text: String): String {
+        // voice switch command — handled before Rust routing (UI concern)
+        if (text.contains("换声音") || text.contains("换个声音") || text.contains("换一个声音")) {
+            val label = VoiceBox.nextVoice(this)
+            return if (label.isEmpty()) "这台设备只有一个中文声音哦～" else "好呀，换成 $label 啦！再说句话听听？"
+        }
+        val intent = PigNative.parseIntent(PigNative.classify(text))
+        android.util.Log.i("PiPig", "intent: $intent")
+        return when (intent) {
+            is PigNative.Intent.LookupWord -> {
+                PigNative.lookupWord(intent.word).ifEmpty { answerWithKnowledge(text) }
+            }
+            is PigNative.Intent.StartQuiz -> startQuizTurn(intent.level)
+            PigNative.Intent.DailyStory -> dailyStory()
+            PigNative.Intent.DateTime -> {
+                val now = java.text.SimpleDateFormat("现在是M月d日 EEEE HH点mm分", java.util.Locale.CHINESE)
+                    .format(java.util.Date())
+                "嗯嗯，$now。"
+            }
+            PigNative.Intent.Chat -> answerWithKnowledge(text)
+        }
+    }
+
+    // ── quiz + word book (SM-2) ──
+    private var pendingQuiz: Pair<String, String>? = null // word to meaning
+
+    private fun startQuizTurn(level: String?): String {
+        val lvl = level ?: "小学"
+        val pair = PigNative.quizWord(lvl)
+        if (pair.isEmpty()) return "这个级别暂时没有词了，换个级别试试？"
+        val (word, meaning) = pair.split("|", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
+        pendingQuiz = word to meaning
+        return "🐷 英语小测验 [$lvl]！\n\n🔤 $word\n\n猜猜它是什么意思？直接说答案，答对有奖励哦！说「答案」直接看。"
+    }
+
+    private fun gradeQuiz(guess: String): String {
+        val (word, meaning) = pendingQuiz ?: return ""
+        val gaveUp = guess.contains("答案") || guess.contains("不知道")
+        val correct = !gaveUp && PigNative.checkQuizAnswer(word, guess)
+        PigNative.recordQuizResult(word, correct)
+        pendingQuiz = null
+        return if (correct) {
+            "🎉 答对啦！$word = $meaning。明天我再考考它，说「考考我」继续！"
+        } else {
+            "😅 $word 的意思是：$meaning。这个词我记到错词本里啦，晚上说「错词故事」听它的故事！"
+        }
+    }
+
+    // ── daily mistake-word story ──
+    private fun dailyStory(): String {
+        val raw = PigNative.storyWords(3)
+        if (raw.isEmpty()) {
+            return "你还没有错词呢！先来「考考我」背几个单词，答错的词我会编成小故事讲给你听～"
+        }
+        val (prompt, fallback) = PigNative.storyPrompt(raw).split("\u001F", limit = 2)
+            .let { it[0] to it.getOrElse(1) { "" } }
+        // LLM story when the brain is ready; template story otherwise —
+        // the child always gets tonight's story.
+        return if (LocalBrain.ready) {
+            val r = LocalBrain.chat(
+                "你是会讲英文小故事的可爱小猪家教。只输出故事和总结，不要解释。 /no_think",
+                emptyList(), prompt, 220
+            )
+            if (r.startsWith("ERR:")) fallback else r
+        } else {
+            fallback
+        }
     }
 
     private fun showBubble(text: String) {
@@ -562,7 +607,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         Choreographer.getInstance().removeFrameCallback(this)
         mic?.stop()
         recognizer?.destroy()
-        tts?.shutdown()
+        VoiceBox.stop()
         AudioBrain.shutdown()
         LocalBrain.shutdown()
         try { wm.removeView(overlay) } catch (_: Exception) {}
