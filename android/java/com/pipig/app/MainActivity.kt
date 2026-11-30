@@ -32,7 +32,7 @@ class MainActivity : Activity() {
             textSize = 22f
         })
         root.addView(TextView(this).apply {
-            text = "小猪会在桌面上跑来跑去。点它一下说话，再点一下停止；双击切换持续对话。回复自动朗读。\n默认用骁龙 NPU 端侧模型（Qwen3-0.6B），首次联网下载约 500MB，之后完全离线。不填 API Key 也能用。"
+            text = "小猪会在桌面上跑来跑去。点它一下说话，再点一下停止；双击切换持续对话。回复自动朗读。\n默认用骁龙 NPU 端侧模型（Qwen3-4B），首次联网下载约 2.4GB，之后完全离线。不填 API Key 也能用；填了则难题和故事自动用云端，回答更好。"
             textSize = 14f
         })
 

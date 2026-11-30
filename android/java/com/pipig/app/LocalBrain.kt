@@ -22,10 +22,11 @@ import kotlinx.coroutines.runBlocking
 /**
  * On-device LLM brain via Qualcomm GenieX (Hexagon NPU).
  *
- * Default model: Qwen3-0.6B GGUF (Q4_0) — small, multilingual, runs on the
- * Snapdragon 8 Elite Gen 5 NPU through the llama.cpp runtime. Weights are
- * pulled once (resumable) from HuggingFace, or ModelScope when the user picks
- * the China mirror. After download everything stays on the device.
+ * Default model: Qwen3-4B-Instruct-2507 GGUF (Q4_0, ~2.4GB) — non-thinking,
+ * multilingual, runs on the Snapdragon 8 Elite Gen 5 NPU through the
+ * llama.cpp runtime. Weights are pulled once (resumable) from HuggingFace,
+ * or ModelScope when the user picks the China mirror. After download
+ * everything stays on the device.
  *
  * States: Uninit → Downloading(pct) → Loading → Ready | Failed(msg).
  * PigService polls [statusLine] for the bubble and calls [chat] only when ready.
@@ -93,7 +94,7 @@ object LocalBrain {
                     .llmCreateInput(
                         LlmCreateInput(
                             model_path = p.model_path,
-                            config = ModelConfig(nCtx = 2048),
+                            config = ModelConfig(nCtx = 4096),
                             runtime_id = "llama_cpp",
                             compute_unit = null, // null → Hexagon NPU on Snapdragon
                         )

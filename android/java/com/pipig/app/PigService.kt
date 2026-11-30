@@ -488,7 +488,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         }
         if (LocalBrain.ready) {
             val sb = StringBuilder()
-            VoiceBox.stop()
+            if (!VoiceBox.isSpeaking) VoiceBox.stop()
             val err = LocalBrain.chatStream(system + " /no_think", history.takeLast(4), text, 96) { tok ->
                 sb.append(tok)
                 VoiceBox.feed(tok)
@@ -516,7 +516,9 @@ class PigService : Service(), Choreographer.FrameCallback {
     /** Cloud streaming turn; feeds VoiceBox per token. */
     private fun streamCloud(system: String, text: String, maxTokens: Int): String {
         val sb = StringBuilder()
-        VoiceBox.stop()
+        // only stop when idle: a failed stream may have already spoken its
+        // first sentences — cutting them mid-word sounds broken
+        if (!VoiceBox.isSpeaking) VoiceBox.stop()
         val r = CloudBrain.chatStream(this, system, history.takeLast(4), text, maxTokens) { tok ->
             sb.append(tok)
             VoiceBox.feed(tok)
@@ -766,7 +768,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         // on-device; template guarantees the child always gets a story.
         if (CloudBrain.configured(this)) {
             val sb = StringBuilder()
-            VoiceBox.stop()
+            if (!VoiceBox.isSpeaking) VoiceBox.stop()
             val r = CloudBrain.chatStream(this, storySystem, emptyList(), prompt, 400) { tok ->
                 sb.append(tok); VoiceBox.feed(tok)
             }
@@ -778,7 +780,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         }
         if (LocalBrain.ready) {
             val sb = StringBuilder()
-            VoiceBox.stop()
+            if (!VoiceBox.isSpeaking) VoiceBox.stop()
             val err = LocalBrain.chatStream(storySystem + " /no_think", emptyList(), prompt, 220) { tok ->
                 sb.append(tok); VoiceBox.feed(tok)
             }

@@ -33,7 +33,7 @@ class CaptureActivity : Activity() {
             textSize = 22f
         })
         root.addView(TextView(this).apply {
-            text = "把作业平放、光线充足、整页拍清楚。小猪会逐题批改，错的题自动进错题本。\n首次使用需下载视觉模型（约2GB，之后离线）。"
+            text = "把作业平放、光线充足、整页拍清楚。小猪会逐题批改，错的题自动进错题本。\n首次使用需下载视觉模型（约3GB，之后离线）。"
             textSize = 14f
             setPadding(0, pad / 2, 0, pad)
         })
