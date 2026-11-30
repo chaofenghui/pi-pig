@@ -29,6 +29,7 @@ object PigNative {
         const val EXERCISE = "exercise"
         const val REVIEW = "review"
         const val SUMMARY = "summary"
+        const val PHOTO = "photo"
         const val STORY = "story"
         const val DATETIME = "datetime"
         const val CHAT = "chat"
@@ -56,6 +57,8 @@ object PigNative {
     external fun gradeExercise(guess: String): String
     /** "subject|chapter|wrong|due;…" summary. */
     external fun mistakeSummary(): String
+    /** Record a photo-graded wrong answer into the mistake book. */
+    external fun recordPhotoMistake(subject: String, question: String, myAnswer: String, answer: String)
 
     /** Parsed classify() result. */
     sealed class Intent {
@@ -64,6 +67,7 @@ object PigNative {
         data class StartExercise(val subject: String?) : Intent()
         data class ReviewMistakes(val subject: String?) : Intent()
         object MistakeSummary : Intent()
+        object PhotoGrade : Intent()
         object DailyStory : Intent()
         object DateTime : Intent()
         object Chat : Intent()
@@ -77,6 +81,7 @@ object PigNative {
             IntentMsg.EXERCISE -> Intent.StartExercise(parts.getOrNull(1)?.ifEmpty { null })
             IntentMsg.REVIEW -> Intent.ReviewMistakes(parts.getOrNull(1)?.ifEmpty { null })
             IntentMsg.SUMMARY -> Intent.MistakeSummary
+            IntentMsg.PHOTO -> Intent.PhotoGrade
             IntentMsg.STORY -> Intent.DailyStory
             IntentMsg.DATETIME -> Intent.DateTime
             else -> Intent.Chat

@@ -87,6 +87,7 @@ pub extern "system" fn Java_com_pipig_app_PigNative_classify(
         Intent::StartExercise { subject } => format!("exercise|{}", subject.unwrap_or_default()),
         Intent::ReviewMistakes { subject } => format!("review|{}", subject.unwrap_or_default()),
         Intent::MistakeSummary => "summary".into(),
+        Intent::PhotoGrade => "photo".into(),
         Intent::DailyStory => "story".into(),
         Intent::DateTime => "datetime".into(),
         Intent::Knowledge => "chat".into(), // knowledge questions ride the chat path (KB context)
@@ -311,6 +312,51 @@ pub extern "system" fn Java_com_pipig_app_PigNative_gradeExercise(
     let verdict = if correct { "correct" } else { "wrong" };
     let out = format!("{}\u{1F}{}\u{1F}{}", verdict, ex.answer, ex.hint);
     env.new_string(out).unwrap().into_raw()
+}
+
+/// Record a photo-graded mistake directly (no pending exercise): the VLM
+/// saw the child's written answer on paper. Creates/updates the mistake
+/// book entry with SM-2 scheduling.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_recordPhotoMistake(
+    mut env: JNIEnv,
+    _class: JClass,
+    subject: JString,
+    question: JString,
+    my_answer: JString,
+    answer: JString,
+) {
+    let mut get = |s: JString| -> String { env.get_string(&s).map(|v| v.into()).unwrap_or_default() };
+    let subject = get(subject);
+    let question = get(question);
+    let my_answer = get(my_answer);
+    let answer = get(answer);
+    if question.trim().is_empty() {
+        return;
+    }
+    let ex = pi_pig_core::mistakes::Exercise {
+        id: format!("photo-{}", {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            question.hash(&mut h);
+            h.finish()
+        }),
+        subject: if subject.is_empty() { "其他".into() } else { subject },
+        grade: String::new(),
+        chapter: "拍照批改".into(),
+        kind: "text".into(),
+        question,
+        answer,
+        hint: String::new(),
+    };
+    let mut mb = MISTAKES.lock().unwrap();
+    let b = mb.get_or_insert_with(MistakeBook::default);
+    b.record(&ex, &my_answer, false);
+    let dir = BOOK_DIR.lock().unwrap().clone();
+    let path = format!("{}/mistakes.json", dir.trim_end_matches('/'));
+    if !dir.is_empty() {
+        b.save(&path);
+    }
 }
 
 /// Mistake summary for "错题整理": "subject|chapter|wrong|due;…" top 8.

@@ -77,6 +77,13 @@ class MainActivity : Activity() {
             }
         })
 
+        root.addView(Button(this).apply {
+            text = "📷 拍照批改作业"
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, CaptureActivity::class.java))
+            }
+        })
+
         // Voice picker: the engine's Chinese voices, with a preview button.
         // Naturalness matters most for a tutor — let the child pick the one
         // they like listening to.

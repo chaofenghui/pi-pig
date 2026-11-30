@@ -83,6 +83,88 @@ class PigService : Service(), Choreographer.FrameCallback {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_GRADE_PHOTO) {
+            val path = intent.getStringExtra(EXTRA_IMAGE_PATH)
+            if (!path.isNullOrEmpty()) {
+                gradePhoto(java.io.File(path))
+            }
+        }
+        return START_STICKY
+    }
+
+    // ── photo homework grading ──
+    private fun gradePhoto(image: java.io.File) {
+        if (busy) {
+            showBubble("⏳ 正在忙，等一下再拍哦")
+            return
+        }
+        busy = true
+        PigNative.setMood(2)
+        showBubble("📷 收到作业照片，让我看看…")
+        VisionBrain.start(this)
+        Thread {
+            // wait for the vision model (first use downloads ~2GB)
+            val deadline = System.currentTimeMillis() + 30 * 60_000L
+            while (!VisionBrain.ready && System.currentTimeMillis() < deadline) {
+                if (VisionBrain.state == "failed") break
+                val st = VisionBrain.statusLine()
+                if (st.isNotEmpty()) handler.post { showBubble(st) }
+                Thread.sleep(1500)
+            }
+            if (!VisionBrain.ready) {
+                handler.post { finishTurn("ERR:视觉模型没准备好，稍后再拍一次试试") }
+                return@Thread
+            }
+            handler.post { showBubble("🔍 正在逐题批改…") }
+            val t0 = System.currentTimeMillis()
+            val raw = VisionBrain.grade(image.absolutePath)
+            android.util.Log.i("PiPig", "photo grade ${System.currentTimeMillis() - t0}ms: $raw")
+            // free the NPU for the audio/text brains
+            VisionBrain.release()
+            if (raw.startsWith("ERR:")) {
+                handler.post { finishTurn(raw) }
+                return@Thread
+            }
+            val (reply, wrongCount) = parsePhotoGrading(raw)
+            handler.post {
+                finishTurn(reply)
+                if (wrongCount > 0) {
+                    handler.postDelayed({ showBubble("📝 ${wrongCount}道错题已进错题本，说「复习错题」重做！") }, 4000)
+                }
+            }
+        }.start()
+    }
+
+    /** Parse "题目|学科|学生答案|正确答案|对/错" lines; record wrong ones. */
+    private fun parsePhotoGrading(raw: String): Pair<String, Int> {
+        var total = 0
+        var wrong = 0
+        val details = StringBuilder()
+        for (line in raw.lines()) {
+            val p = line.split("|").map { it.trim() }
+            if (p.size < 5) continue
+            val (q, subj, mine, correct, verdict) = listOf(p[0], p[1], p[2], p[3], p[4])
+            if (q.isEmpty() || q == "看不清") continue
+            total++
+            val isWrong = verdict.contains("错")
+            if (isWrong) {
+                wrong++
+                PigNative.recordPhotoMistake(subj, q, mine, correct)
+                details.append("\n❌ $q：你写 $mine，应为 $correct")
+            }
+        }
+        if (total == 0) {
+            return "📷 照片里的题没看清，换个光线再拍一张？" to 0
+        }
+        val head = if (wrong == 0) {
+            "🎉 全对！${total}道题都做得棒棒的！"
+        } else {
+            "📷 批改完啦：${total}道题，对${total - wrong}道，错${wrong}道。"
+        }
+        return (head + details.toString()) to wrong
+    }
+
     override fun onCreate() {
         super.onCreate()
         startInForeground()
@@ -544,6 +626,12 @@ class PigService : Service(), Choreographer.FrameCallback {
             is PigNative.Intent.StartExercise -> startExerciseTurn(intent.subject, review = false)
             is PigNative.Intent.ReviewMistakes -> startExerciseTurn(intent.subject, review = true)
             PigNative.Intent.MistakeSummary -> mistakeSummary()
+            PigNative.Intent.PhotoGrade -> {
+                handler.post {
+                    startActivity(Intent(this, CaptureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }
+                "好呀，相机打开啦！把作业拍清楚，我来逐题批改～"
+            }
             PigNative.Intent.DailyStory -> dailyStory()
             PigNative.Intent.DateTime -> {
                 val now = java.text.SimpleDateFormat("现在是M月d日 EEEE HH点mm分", java.util.Locale.CHINESE)
@@ -660,5 +748,9 @@ class PigService : Service(), Choreographer.FrameCallback {
         super.onDestroy()
     }
 
-    companion object { private val BUBBLE_TOKEN = Object() }
+    companion object {
+        private val BUBBLE_TOKEN = Object()
+        const val ACTION_GRADE_PHOTO = "com.pipig.app.GRADE_PHOTO"
+        const val EXTRA_IMAGE_PATH = "image_path"
+    }
 }

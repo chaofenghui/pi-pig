@@ -26,6 +26,8 @@ pub enum Intent {
     ReviewMistakes { subject: Option<String> },
     /// "错题整理" → per-subject/chapter summary
     MistakeSummary,
+    /// "拍照批改" → open the camera flow
+    PhotoGrade,
     /// "讲个错词故事" / "今天的故事" → daily mistake-word story
     DailyStory,
     /// "现在几点" / "明天几号" → local tool answer
@@ -45,6 +47,7 @@ const EXERCISE_TRIGGERS: &[&str] = &[
     "来道题", "出一道题", "批改", "判作业", "检查作业",
 ];
 const REVIEW_TRIGGERS: &[&str] = &["复习错题", "错题复习", "重做错题", "错题练习"];
+const PHOTO_TRIGGERS: &[&str] = &["拍照批改", "拍照判", "拍作业", "批改照片", "照片批改", "拍张作业"];
 const SUMMARY_TRIGGERS: &[&str] = &["错题整理", "错题统计", "错题本", "哪些错", "错得最多", "薄弱"];
 const STORY_TRIGGERS: &[&str] = &["错词故事", "今天的故事", "每日故事", "讲个故事", "听故事", "故事"];
 const DT_TRIGGERS: &[&str] = &[
@@ -74,6 +77,11 @@ pub fn classify(text: &str, kb: &KnowledgeBase) -> Intent {
     for s in SUMMARY_TRIGGERS {
         if t.contains(s) {
             return Intent::MistakeSummary;
+        }
+    }
+    for p in PHOTO_TRIGGERS {
+        if t.contains(p) {
+            return Intent::PhotoGrade;
         }
     }
     for e in EXERCISE_TRIGGERS {
