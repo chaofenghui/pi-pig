@@ -29,16 +29,18 @@ pub struct TextbookEntry {
 pub struct KnowledgeBase {
     pub vocab: Vec<VocabWord>,
     pub textbooks: Vec<TextbookEntry>,
+    pub exercises: Vec<crate::mistakes::Exercise>,
     /// lowercase English word -> vocab index, for O(1) exact lookup
     word_index: HashMap<String, usize>,
 }
 
 const VOCAB_JSON: &str = include_str!("../data/vocab.json");
 const TEXTBOOKS_JSON: &str = include_str!("../data/textbooks.json");
+const EXERCISES_JSON: &str = include_str!("../data/exercises.json");
 
 impl KnowledgeBase {
     pub fn new() -> Self {
-        Self::from_json(VOCAB_JSON, TEXTBOOKS_JSON)
+        Self::from_json(VOCAB_JSON, TEXTBOOKS_JSON, EXERCISES_JSON)
     }
 
     /// Load with external overrides: if `dir/vocab.json` or
@@ -55,6 +57,7 @@ impl KnowledgeBase {
         };
         let vocab_raw = read("vocab.json", VOCAB_JSON);
         let tb_raw = read("textbooks.json", TEXTBOOKS_JSON);
+        let ex_raw = read("exercises.json", EXERCISES_JSON);
         // Validate each half independently so one bad file doesn't discard
         // the good one.
         let vocab_ok = serde_json::from_str::<Vec<VocabWord>>(&vocab_raw)
@@ -63,23 +66,29 @@ impl KnowledgeBase {
         let tb_ok = serde_json::from_str::<Vec<TextbookEntry>>(&tb_raw)
             .map(|v| !v.is_empty())
             .unwrap_or(false);
+        let ex_ok = serde_json::from_str::<Vec<crate::mistakes::Exercise>>(&ex_raw)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
         Self::from_json(
             if vocab_ok { &vocab_raw } else { VOCAB_JSON },
             if tb_ok { &tb_raw } else { TEXTBOOKS_JSON },
+            if ex_ok { &ex_raw } else { EXERCISES_JSON },
         )
     }
 
-    fn from_json(vocab_json: &str, textbooks_json: &str) -> Self {
+    fn from_json(vocab_json: &str, textbooks_json: &str, exercises_json: &str) -> Self {
         let vocab: Vec<VocabWord> =
             serde_json::from_str(vocab_json).expect("vocab json is valid");
         let textbooks: Vec<TextbookEntry> =
             serde_json::from_str(textbooks_json).expect("textbooks json is valid");
+        let exercises: Vec<crate::mistakes::Exercise> =
+            serde_json::from_str(exercises_json).expect("exercises json is valid");
         let word_index = vocab
             .iter()
             .enumerate()
             .map(|(i, w)| (w.word.to_lowercase(), i))
             .collect();
-        Self { vocab, textbooks, word_index }
+        Self { vocab, textbooks, exercises, word_index }
     }
 
     /// Exact word lookup (case-insensitive). O(1) via the index.

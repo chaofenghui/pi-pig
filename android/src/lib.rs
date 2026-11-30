@@ -15,6 +15,7 @@
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jint, jboolean, jstring};
 use jni::JNIEnv;
+use pi_pig_core::mistakes::{grade, MistakeBook};
 use pi_pig_core::router::{classify, story_prompt, Intent, WordBook};
 use pi_pig_core::{KnowledgeBase, Pig, PigMood};
 use std::sync::Mutex;
@@ -22,8 +23,11 @@ use std::sync::Mutex;
 static PIG: Mutex<Option<Pig>> = Mutex::new(None);
 static KB: Mutex<Option<KnowledgeBase>> = Mutex::new(None);
 static BOOK: Mutex<Option<WordBook>> = Mutex::new(None);
+static MISTAKES: Mutex<Option<MistakeBook>> = Mutex::new(None);
 /// (word, meaning) of a pending quiz turn, set by quiz_word
 static PENDING: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// exercise id of a pending exercise turn
+static PENDING_EX: Mutex<Option<String>> = Mutex::new(None);
 /// dir where the word book persists (set at reload time)
 static BOOK_DIR: Mutex<String> = Mutex::new(String::new());
 
@@ -57,6 +61,10 @@ pub extern "system" fn Java_com_pipig_app_PigNative_reloadKnowledge(
     let book = if dir.is_empty() { WordBook::default() } else { WordBook::load(&book_path) };
     log(&format!("word book: {} tracked words", book.words.len()));
     *BOOK.lock().unwrap() = Some(book);
+    let mpath = format!("{}/mistakes.json", dir.trim_end_matches('/'));
+    let mb = if dir.is_empty() { MistakeBook::default() } else { MistakeBook::load(&mpath) };
+    log(&format!("mistake book: {} tracked items", mb.items.len()));
+    *MISTAKES.lock().unwrap() = Some(mb);
 }
 
 // ── intent routing (all sub-millisecond, no LLM) ──
@@ -76,6 +84,9 @@ pub extern "system" fn Java_com_pipig_app_PigNative_classify(
     let out = match classify(&t, kb) {
         Intent::LookupWord { word } => format!("lookup|{}", word),
         Intent::StartQuiz { level } => format!("quiz|{}", level.unwrap_or_default()),
+        Intent::StartExercise { subject } => format!("exercise|{}", subject.unwrap_or_default()),
+        Intent::ReviewMistakes { subject } => format!("review|{}", subject.unwrap_or_default()),
+        Intent::MistakeSummary => "summary".into(),
         Intent::DailyStory => "story".into(),
         Intent::DateTime => "datetime".into(),
         Intent::Knowledge => "chat".into(), // knowledge questions ride the chat path (KB context)
@@ -224,6 +235,98 @@ pub extern "system" fn Java_com_pipig_app_PigNative_storyPrompt(
     let (prompt, fallback) = story_prompt(&parsed);
     env.new_string(format!("{}\u{1F}{}", prompt, fallback)).unwrap().into_raw()
 }
+
+// ── all-subject exercises + mistake book ──
+
+/// Pick an exercise: due mistakes of the subject first, then a fresh random
+/// one. Returns "id\u{1F}subject\u{1F}question" or "".
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_pickExercise(
+    mut env: JNIEnv,
+    _class: JClass,
+    subject: JString,
+    review: jboolean,
+) -> jstring {
+    let subj: String = env.get_string(&subject).map(|v| v.into()).unwrap_or_default();
+    let kb = KB.lock().unwrap();
+    let fallback = KnowledgeBase::new();
+    let kb = kb.as_ref().unwrap_or(&fallback);
+    let mb = MISTAKES.lock().unwrap();
+    let empty = String::new();
+
+    // review mode (or any mode): due mistakes first
+    if let Some(b) = mb.as_ref() {
+        let due = b.due(if subj.is_empty() { None } else { Some(&subj) }, true);
+        if let Some(m) = due.first() {
+            if let Some(ex) = kb.exercises.iter().find(|e| e.id == m.exercise_id) {
+                *PENDING_EX.lock().unwrap() = Some(ex.id.clone());
+                let out = format!("{}\u{1F}{}\u{1F}{}", ex.id, ex.subject, ex.question);
+                return env.new_string(out).unwrap().into_raw();
+            }
+        }
+    }
+    if review != 0 {
+        // review requested but nothing due
+        return env.new_string(empty).unwrap().into_raw();
+    }
+    // fresh exercise of the subject (or any)
+    let pool: Vec<&pi_pig_core::mistakes::Exercise> = kb.exercises.iter()
+        .filter(|e| subj.is_empty() || e.subject == subj)
+        .collect();
+    if pool.is_empty() {
+        return env.new_string(empty).unwrap().into_raw();
+    }
+    let ex = pool[fastrand::usize(..pool.len())];
+    *PENDING_EX.lock().unwrap() = Some(ex.id.clone());
+    let out = format!("{}\u{1F}{}\u{1F}{}", ex.id, ex.subject, ex.question);
+    env.new_string(out).unwrap().into_raw()
+}
+
+/// Grade the pending exercise answer. Returns
+/// "correct\u{1F}answer\u{1F}hint" or "wrong\u{1F}answer\u{1F}hint";
+/// records the result into the mistake book either way.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_gradeExercise(
+    mut env: JNIEnv,
+    _class: JClass,
+    guess: JString,
+) -> jstring {
+    let g: String = env.get_string(&guess).map(|v| v.into()).unwrap_or_default();
+    let id = PENDING_EX.lock().unwrap().take();
+    let Some(id) = id else { return env.new_string("").unwrap().into_raw() };
+    let kb = KB.lock().unwrap();
+    let fallback = KnowledgeBase::new();
+    let kb = kb.as_ref().unwrap_or(&fallback);
+    let Some(ex) = kb.exercises.iter().find(|e| e.id == id).cloned() else {
+        return env.new_string("").unwrap().into_raw();
+    };
+    let correct = grade(&ex, &g);
+    let mut mb = MISTAKES.lock().unwrap();
+    let b = mb.get_or_insert_with(MistakeBook::default);
+    b.record(&ex, &g, correct);
+    let path = format!("{}/mistakes.json", BOOK_DIR.lock().unwrap().trim_end_matches('/'));
+    if !path.starts_with("/") || !path.is_empty() {
+        b.save(&path);
+    }
+    let verdict = if correct { "correct" } else { "wrong" };
+    let out = format!("{}\u{1F}{}\u{1F}{}", verdict, ex.answer, ex.hint);
+    env.new_string(out).unwrap().into_raw()
+}
+
+/// Mistake summary for "错题整理": "subject|chapter|wrong|due;…" top 8.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_mistakeSummary(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let mb = MISTAKES.lock().unwrap();
+    let out: Vec<String> = mb.as_ref()
+        .map(|b| b.summary().into_iter().take(8)
+            .map(|(s, c, w, d)| format!("{}|{}|{}|{}", s, c, w, d)).collect())
+        .unwrap_or_default();
+    env.new_string(out.join(";")).unwrap().into_raw()
+}
+
 /// Decoded RGBA frames: (name, width, height, bytes). Mirrored variants are
 /// produced at load time so the pig can face left without a canvas transform.
 static FRAMES: Mutex<Vec<(&'static str, u32, u32, Vec<u8>)>> = Mutex::new(Vec::new());

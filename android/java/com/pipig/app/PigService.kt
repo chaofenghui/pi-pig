@@ -510,10 +510,11 @@ class PigService : Service(), Choreographer.FrameCallback {
         PigNative.setMood(2)
         showBubble("🤔 $text")
         Thread {
-            // quiz answer grading takes priority over routing — a bare
-            // "苹果" while a quiz is pending is a guess, not a lookup
+            // pending turns take priority over routing — a bare answer while
+            // a quiz/exercise is pending is a guess, not a new question
             val quizReply = pendingQuiz?.let { gradeQuiz(text) }
-            val reply = quizReply ?: routeAndAnswer(text)
+            val exReply = if (quizReply == null) pendingExercise?.let { gradeExerciseTurn(text) } else null
+            val reply = quizReply ?: exReply ?: routeAndAnswer(text)
             handler.post { finishTurn(reply) }
         }.start()
     }
@@ -540,6 +541,9 @@ class PigService : Service(), Choreographer.FrameCallback {
                 PigNative.lookupWord(intent.word).ifEmpty { answerWithKnowledge(text) }
             }
             is PigNative.Intent.StartQuiz -> startQuizTurn(intent.level)
+            is PigNative.Intent.StartExercise -> startExerciseTurn(intent.subject, review = false)
+            is PigNative.Intent.ReviewMistakes -> startExerciseTurn(intent.subject, review = true)
+            PigNative.Intent.MistakeSummary -> mistakeSummary()
             PigNative.Intent.DailyStory -> dailyStory()
             PigNative.Intent.DateTime -> {
                 val now = java.text.SimpleDateFormat("现在是M月d日 EEEE HH点mm分", java.util.Locale.CHINESE)
@@ -552,6 +556,7 @@ class PigService : Service(), Choreographer.FrameCallback {
 
     // ── quiz + word book (SM-2) ──
     private var pendingQuiz: Pair<String, String>? = null // word to meaning
+    private var pendingExercise: String? = null // exercise id
 
     private fun startQuizTurn(level: String?): String {
         val lvl = level ?: "小学"
@@ -573,6 +578,47 @@ class PigService : Service(), Choreographer.FrameCallback {
         } else {
             "😅 $word 的意思是：$meaning。这个词我记到错词本里啦，晚上说「错词故事」听它的故事！"
         }
+    }
+
+    // ── all-subject exercises + mistake book ──
+    private fun startExerciseTurn(subject: String?, review: Boolean): String {
+        val raw = PigNative.pickExercise(subject ?: "", review)
+        if (raw.isEmpty()) {
+            return if (review) {
+                "🎉 太棒了，现在没有到期的错题！继续保持，或者来道新题练练？"
+            } else {
+                "这个学科暂时没有练习题哦，换个学科试试？"
+            }
+        }
+        val parts = raw.split("\u001F")
+        if (parts.size < 3) return "出题出了点小问题，再试一次？"
+        pendingExercise = parts[0]
+        val prefix = if (review) "📝 错题重做" else "📝 练习"
+        return "$prefix [${parts[1]}]\n\n${parts[2]}\n\n直接说答案，我来批改！"
+    }
+
+    private fun gradeExerciseTurn(guess: String): String {
+        pendingExercise = null
+        val raw = PigNative.gradeExercise(guess)
+        if (raw.isEmpty()) return ""
+        val parts = raw.split("\u001F")
+        if (parts.size < 3) return ""
+        val (verdict, answer, hint) = Triple(parts[0], parts[1], parts[2])
+        return if (verdict == "correct") {
+            "🎉 答对啦！答案就是 $answer。这道题我记下了，过几天再考考你～"
+        } else {
+            "😅 不对哦。正确答案是 $answer。提示：$hint。这道题进错题本啦，说「复习错题」再来！"
+        }
+    }
+
+    private fun mistakeSummary(): String {
+        val raw = PigNative.mistakeSummary()
+        if (raw.isEmpty()) return "错题本还是空的！先来做几道题，错的我帮你记下来～"
+        val lines = raw.split(";").filter { it.isNotEmpty() }.map { row ->
+            val p = row.split("|")
+            if (p.size >= 4) "${p[0]}·${p[1]}：错${p[2]}次，${p[3]}道待复习" else row
+        }
+        return "📊 错题整理（错得最多的在前）：\n" + lines.joinToString("\n") + "\n\n说「复习错题」开始重做！"
     }
 
     // ── daily mistake-word story ──

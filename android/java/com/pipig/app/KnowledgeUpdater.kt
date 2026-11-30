@@ -31,7 +31,7 @@ object KnowledgeUpdater {
         "https://ghproxy.net/https://raw.githubusercontent.com/chaofenghui/pi-pig/main/core/data/",
         "https://gh-proxy.com/https://raw.githubusercontent.com/chaofenghui/pi-pig/main/core/data/",
     )
-    private val FILES = listOf("vocab.json", "textbooks.json")
+    private val FILES = listOf("vocab.json", "textbooks.json", "exercises.json")
 
     private val executor = Executors.newSingleThreadExecutor()
     @Volatile private var running = false

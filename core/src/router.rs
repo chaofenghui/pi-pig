@@ -20,6 +20,12 @@ pub enum Intent {
     LookupWord { word: String },
     /// "考考我" / "背单词" / "quiz" → start a quiz turn
     StartQuiz { level: Option<String> },
+    /// "来道数学题" / "批改" → all-subject exercise turn
+    StartExercise { subject: Option<String> },
+    /// "复习错题" → due mistakes first
+    ReviewMistakes { subject: Option<String> },
+    /// "错题整理" → per-subject/chapter summary
+    MistakeSummary,
     /// "讲个错词故事" / "今天的故事" → daily mistake-word story
     DailyStory,
     /// "现在几点" / "明天几号" → local tool answer
@@ -34,6 +40,12 @@ const QUIZ_TRIGGERS: &[&str] = &[
     "考考我", "背单词", "测我", "抽我", "小测验", "quiz", "考我", "出题",
     "再来一题", "换一题", "再考", "下一题",
 ];
+const EXERCISE_TRIGGERS: &[&str] = &[
+    "做题", "练习题", "数学题", "物理题", "化学题", "语文题", "历史题", "地理题", "生物题",
+    "来道题", "出一道题", "批改", "判作业", "检查作业",
+];
+const REVIEW_TRIGGERS: &[&str] = &["复习错题", "错题复习", "重做错题", "错题练习"];
+const SUMMARY_TRIGGERS: &[&str] = &["错题整理", "错题统计", "错题本", "哪些错", "错得最多", "薄弱"];
 const STORY_TRIGGERS: &[&str] = &["错词故事", "今天的故事", "每日故事", "讲个故事", "听故事", "故事"];
 const DT_TRIGGERS: &[&str] = &[
     "几点", "什么时间", "现在时间", "今天几号", "几号", "星期几", "日期",
@@ -48,6 +60,25 @@ pub fn classify(text: &str, kb: &KnowledgeBase) -> Intent {
     for q in QUIZ_TRIGGERS {
         if lower.contains(q) {
             return Intent::StartQuiz { level: parse_level_hint(t) };
+        }
+    }
+    for r in REVIEW_TRIGGERS {
+        if t.contains(r) {
+            return Intent::ReviewMistakes { subject: parse_subject_hint(t) };
+        }
+    }
+    // "复习数学错题" — subject sits between 复习 and 错题
+    if t.contains("复习") && t.contains("错题") {
+        return Intent::ReviewMistakes { subject: parse_subject_hint(t) };
+    }
+    for s in SUMMARY_TRIGGERS {
+        if t.contains(s) {
+            return Intent::MistakeSummary;
+        }
+    }
+    for e in EXERCISE_TRIGGERS {
+        if t.contains(e) {
+            return Intent::StartExercise { subject: parse_subject_hint(t) };
         }
     }
     for s in STORY_TRIGGERS {
@@ -116,6 +147,16 @@ fn lookup_target(t: &str, kb: &KnowledgeBase) -> Option<String> {
                     return Some(w.word.clone());
                 }
             }
+        }
+    }
+    None
+}
+
+/// Subject hints: "来道物理题" → "物理".
+fn parse_subject_hint(t: &str) -> Option<String> {
+    for s in ["数学", "物理", "化学", "语文", "英语", "生物", "历史", "地理", "道德与法治", "政治"] {
+        if t.contains(s) {
+            return Some(if s == "政治" { "道德与法治".into() } else { s.into() });
         }
     }
     None
@@ -313,6 +354,18 @@ mod tests {
     }
 
     // ── router ──
+
+    #[test]
+    fn classify_routes_exercises_and_review() {
+        let kb = kb();
+        assert!(matches!(classify("来道数学题", &kb), Intent::StartExercise { subject: Some(s) } if s == "数学"));
+        assert!(matches!(classify("出道物理题", &kb), Intent::StartExercise { subject: Some(s) } if s == "物理"));
+        assert!(matches!(classify("帮我批改作业", &kb), Intent::StartExercise { .. }));
+        assert!(matches!(classify("复习错题", &kb), Intent::ReviewMistakes { .. }));
+        assert!(matches!(classify("复习数学错题", &kb), Intent::ReviewMistakes { subject: Some(s) } if s == "数学"));
+        assert!(matches!(classify("错题整理一下", &kb), Intent::MistakeSummary));
+        assert!(matches!(classify("我哪个章节错得最多", &kb), Intent::MistakeSummary));
+    }
 
     #[test]
     fn classify_routes_quiz_and_story() {

@@ -26,6 +26,9 @@ object PigNative {
     object IntentMsg {
         const val LOOKUP = "lookup"
         const val QUIZ = "quiz"
+        const val EXERCISE = "exercise"
+        const val REVIEW = "review"
+        const val SUMMARY = "summary"
         const val STORY = "story"
         const val DATETIME = "datetime"
         const val CHAT = "chat"
@@ -46,10 +49,21 @@ object PigNative {
     /** "prompt\u001Ffallback" for the daily story. */
     external fun storyPrompt(words: String): String
 
+    // ── all-subject exercises + mistake book ──
+    /** "id\u001Fsubject\u001Fquestion" ("" if none); review=true only due mistakes. */
+    external fun pickExercise(subject: String, review: Boolean): String
+    /** "correct|wrong\u001Fanswer\u001Fhint" for the pending exercise; records result. */
+    external fun gradeExercise(guess: String): String
+    /** "subject|chapter|wrong|due;…" summary. */
+    external fun mistakeSummary(): String
+
     /** Parsed classify() result. */
     sealed class Intent {
         data class LookupWord(val word: String) : Intent()
         data class StartQuiz(val level: String?) : Intent()
+        data class StartExercise(val subject: String?) : Intent()
+        data class ReviewMistakes(val subject: String?) : Intent()
+        object MistakeSummary : Intent()
         object DailyStory : Intent()
         object DateTime : Intent()
         object Chat : Intent()
@@ -60,6 +74,9 @@ object PigNative {
         return when (parts[0]) {
             IntentMsg.LOOKUP -> Intent.LookupWord(parts.getOrElse(1) { "" })
             IntentMsg.QUIZ -> Intent.StartQuiz(parts.getOrNull(1)?.ifEmpty { null })
+            IntentMsg.EXERCISE -> Intent.StartExercise(parts.getOrNull(1)?.ifEmpty { null })
+            IntentMsg.REVIEW -> Intent.ReviewMistakes(parts.getOrNull(1)?.ifEmpty { null })
+            IntentMsg.SUMMARY -> Intent.MistakeSummary
             IntentMsg.STORY -> Intent.DailyStory
             IntentMsg.DATETIME -> Intent.DateTime
             else -> Intent.Chat
