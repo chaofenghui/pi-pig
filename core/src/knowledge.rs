@@ -1,7 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
-/// Built-in knowledge base: textbooks + English vocabulary
-/// Data is embedded at compile time, loaded from JSON at first run
+/// Built-in knowledge base: K-12 textbook knowledge points + English vocabulary.
+/// Data lives in `core/data/*.json` and is embedded at compile time:
+/// * vocab.json — 7900+ words, 人教版小学(三年级起)→初中→高中 + CET4/6
+///   (converted from the open-source kajweb/dict word books, phonetics
+///   backfilled from skywind3000/ECDICT)
+/// * textbooks.json — 100+ knowledge-point entries covering 语文/数学/英语/
+///   物理/化学/生物/历史/地理/道德与法治, grade 3 through senior high.
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VocabWord {
@@ -23,14 +29,25 @@ pub struct TextbookEntry {
 pub struct KnowledgeBase {
     pub vocab: Vec<VocabWord>,
     pub textbooks: Vec<TextbookEntry>,
+    /// lowercase English word -> vocab index, for O(1) exact lookup
+    word_index: HashMap<String, usize>,
 }
+
+const VOCAB_JSON: &str = include_str!("../data/vocab.json");
+const TEXTBOOKS_JSON: &str = include_str!("../data/textbooks.json");
 
 impl KnowledgeBase {
     pub fn new() -> Self {
-        Self {
-            vocab: Self::builtin_vocab(),
-            textbooks: Self::builtin_textbooks(),
-        }
+        let vocab: Vec<VocabWord> =
+            serde_json::from_str(VOCAB_JSON).expect("embedded vocab.json is valid");
+        let textbooks: Vec<TextbookEntry> =
+            serde_json::from_str(TEXTBOOKS_JSON).expect("embedded textbooks.json is valid");
+        let word_index = vocab
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.word.to_lowercase(), i))
+            .collect();
+        Self { vocab, textbooks, word_index }
     }
 
     /// Get vocab words for a specific level
@@ -49,39 +66,82 @@ impl KnowledgeBase {
         Some((w.word.clone(), w.meaning.clone()))
     }
 
-    /// Search knowledge for a query
+    /// Search knowledge for a natural-language query.
+    ///
+    /// The old implementation matched the WHOLE query as a substring, so
+    /// "苹果用英语怎么说" never hit "apple". Now the query is tokenized:
+    /// * English words (len>=2) → exact vocab lookup, then meaning search
+    /// * Chinese 2-4 char n-grams → vocab meanings + textbook subject/
+    ///   chapter/content, scored by token length (longer match = better)
+    /// Results are ranked by score and capped so the prompt stays small.
     pub fn search(&self, query: &str) -> String {
+        let q_lower = query.to_lowercase();
+        let en_tokens = extract_english_tokens(&q_lower);
+        let cjk_tokens = extract_cjk_ngrams(query);
+
+        // score accumulators
+        let mut vocab_scores: HashMap<usize, usize> = HashMap::new();
+        let mut tb_scores: HashMap<usize, usize> = HashMap::new();
+
+        // English: exact word hits are the strongest signal
+        for t in &en_tokens {
+            if let Some(&i) = self.word_index.get(t) {
+                *vocab_scores.entry(i).or_insert(0) += 100 + t.len();
+            }
+        }
+        // English substring in meaning — only for long tokens; short ones
+        // ("not", "real") would substring-match half the dictionary.
+        if vocab_scores.is_empty() {
+            for t in &en_tokens {
+                if t.len() < 5 {
+                    continue;
+                }
+                for (i, w) in self.vocab.iter().enumerate() {
+                    if w.word.to_lowercase().contains(t) {
+                        *vocab_scores.entry(i).or_insert(0) += 10 + t.len();
+                    }
+                }
+            }
+        }
+        // Chinese tokens: vocab meanings + textbook fields
+        for t in &cjk_tokens {
+            let score = t.chars().count() * t.chars().count(); // longer n-gram wins
+            for (i, w) in self.vocab.iter().enumerate() {
+                if w.meaning.contains(t) {
+                    *vocab_scores.entry(i).or_insert(0) += score;
+                }
+            }
+            for (i, tb) in self.textbooks.iter().enumerate() {
+                if tb.chapter.contains(t) || tb.subject.contains(t) {
+                    *tb_scores.entry(i).or_insert(0) += score * 3;
+                } else if tb.content.contains(t) {
+                    *tb_scores.entry(i).or_insert(0) += score;
+                }
+            }
+        }
+
+        // rank + cap: at most 5 vocab entries and 3 textbook entries
+        let mut v: Vec<(usize, usize)> = vocab_scores.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut t: Vec<(usize, usize)> = tb_scores.into_iter().collect();
+        t.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
         let mut results = Vec::new();
-
-        // Search vocab
-        let q = query.to_lowercase();
-        for w in &self.vocab {
-            if w.word.to_lowercase().contains(&q) || w.meaning.contains(query) {
-                results.push(format!(
-                    "📖 {} [{}] {}\n   例: {}",
-                    w.word, w.phonetic, w.meaning, w.example
-                ));
-            }
+        for (i, _) in t.iter().take(3) {
+            let tb = &self.textbooks[*i];
+            results.push(format!(
+                "📚 {} {} - {}\n   {}",
+                tb.grade, tb.subject, tb.chapter,
+                truncate_chars(&tb.content, 400)
+            ));
         }
-
-        // Search textbooks
-        for t in &self.textbooks {
-            if t.content.contains(query) || t.chapter.contains(query) || t.subject.contains(query) {
-                results.push(format!(
-                    "📚 {} {} - {}\n   {}",
-                    t.grade,
-                    t.subject,
-                    t.chapter,
-                    truncate_chars(&t.content, 200)
-                ));
-            }
+        for (i, _) in v.iter().take(5) {
+            let w = &self.vocab[*i];
+            let phone = if w.phonetic.is_empty() { String::new() } else { format!(" [{}]", w.phonetic) };
+            let example = if w.example.is_empty() { String::new() } else { format!("\n   例: {}", w.example) };
+            results.push(format!("📖 {}{} {}{}", w.word, phone, w.meaning, example));
         }
-
-        if results.is_empty() {
-            String::new()
-        } else {
-            results.join("\n\n")
-        }
+        results.join("\n\n")
     }
 
     /// Build a system prompt that includes knowledge context
@@ -96,122 +156,69 @@ impl KnowledgeBase {
             knowledge
         )
     }
+}
 
-    fn builtin_vocab() -> Vec<VocabWord> {
-        vec![
-            // 小学词汇
-            VocabWord { word: "apple".into(), phonetic: "/ˈæp.əl/".into(), meaning: "苹果".into(), example: "I eat an apple every day.".into(), level: "小学".into() },
-            VocabWord { word: "book".into(), phonetic: "/bʊk/".into(), meaning: "书".into(), example: "This is a good book.".into(), level: "小学".into() },
-            VocabWord { word: "cat".into(), phonetic: "/kæt/".into(), meaning: "猫".into(), example: "The cat is sleeping.".into(), level: "小学".into() },
-            VocabWord { word: "dog".into(), phonetic: "/dɒɡ/".into(), meaning: "狗".into(), example: "I have a dog.".into(), level: "小学".into() },
-            VocabWord { word: "elephant".into(), phonetic: "/ˈel.ɪ.fənt/".into(), meaning: "大象".into(), example: "The elephant is very big.".into(), level: "小学".into() },
-            VocabWord { word: "family".into(), phonetic: "/ˈfæm.əl.i/".into(), meaning: "家庭".into(), example: "I love my family.".into(), level: "小学".into() },
-            VocabWord { word: "garden".into(), phonetic: "/ˈɡɑː.dən/".into(), meaning: "花园".into(), example: "There are flowers in the garden.".into(), level: "小学".into() },
-            VocabWord { word: "happy".into(), phonetic: "/ˈhæp.i/".into(), meaning: "快乐的".into(), example: "I am very happy today.".into(), level: "小学".into() },
-            VocabWord { word: "ice cream".into(), phonetic: "/ˌaɪsˈkriːm/".into(), meaning: "冰淇淋".into(), example: "I like ice cream.".into(), level: "小学".into() },
-            VocabWord { word: "jump".into(), phonetic: "/dʒʌmp/".into(), meaning: "跳".into(), example: "The rabbit can jump high.".into(), level: "小学".into() },
-            VocabWord { word: "kite".into(), phonetic: "/kaɪt/".into(), meaning: "风筝".into(), example: "Let's fly a kite.".into(), level: "小学".into() },
-            VocabWord { word: "lion".into(), phonetic: "/ˈlaɪ.ən/".into(), meaning: "狮子".into(), example: "The lion is the king of animals.".into(), level: "小学".into() },
-            VocabWord { word: "mother".into(), phonetic: "/ˈmʌð.ər/".into(), meaning: "妈妈".into(), example: "My mother is kind.".into(), level: "小学".into() },
-            VocabWord { word: "number".into(), phonetic: "/ˈnʌm.bər/".into(), meaning: "数字".into(), example: "What is your phone number?".into(), level: "小学".into() },
-            VocabWord { word: "orange".into(), phonetic: "/ˈɒr.ɪndʒ/".into(), meaning: "橙子；橙色".into(), example: "I want an orange.".into(), level: "小学".into() },
-            VocabWord { word: "pencil".into(), phonetic: "/ˈpen.səl/".into(), meaning: "铅笔".into(), example: "Give me a pencil, please.".into(), level: "小学".into() },
-            VocabWord { word: "queen".into(), phonetic: "/kwiːn/".into(), meaning: "女王；王后".into(), example: "The queen lives in a palace.".into(), level: "小学".into() },
-            VocabWord { word: "rain".into(), phonetic: "/reɪn/".into(), meaning: "雨".into(), example: "It's raining outside.".into(), level: "小学".into() },
-            VocabWord { word: "school".into(), phonetic: "/skuːl/".into(), meaning: "学校".into(), example: "I go to school every day.".into(), level: "小学".into() },
-            VocabWord { word: "teacher".into(), phonetic: "/ˈtiː.tʃər/".into(), meaning: "老师".into(), example: "Our teacher is very nice.".into(), level: "小学".into() },
-
-            // 初中词汇
-            VocabWord { word: "achieve".into(), phonetic: "/əˈtʃiːv/".into(), meaning: "实现；达到".into(), example: "She achieved her goal.".into(), level: "初中".into() },
-            VocabWord { word: "balance".into(), phonetic: "/ˈbæl.əns/".into(), meaning: "平衡".into(), example: "You need to balance work and rest.".into(), level: "初中".into() },
-            VocabWord { word: "communicate".into(), phonetic: "/kəˈmjuː.nɪ.keɪt/".into(), meaning: "交流".into(), example: "We communicate by email.".into(), level: "初中".into() },
-            VocabWord { word: "develop".into(), phonetic: "/dɪˈvel.əp/".into(), meaning: "发展".into(), example: "The city is developing fast.".into(), level: "初中".into() },
-            VocabWord { word: "environment".into(), phonetic: "/ɪnˈvaɪ.rən.mənt/".into(), meaning: "环境".into(), example: "We should protect the environment.".into(), level: "初中".into() },
-            VocabWord { word: "frequent".into(), phonetic: "/ˈfriː.kwənt/".into(), meaning: "频繁的".into(), example: "He is a frequent visitor.".into(), level: "初中".into() },
-            VocabWord { word: "generous".into(), phonetic: "/ˈdʒen.ər.əs/".into(), meaning: "慷慨的".into(), example: "She is very generous with her time.".into(), level: "初中".into() },
-            VocabWord { word: "hesitate".into(), phonetic: "/ˈhez.ɪ.teɪt/".into(), meaning: "犹豫".into(), example: "Don't hesitate to ask for help.".into(), level: "初中".into() },
-            VocabWord { word: "imagine".into(), phonetic: "/ɪˈmædʒ.ɪn/".into(), meaning: "想象".into(), example: "Imagine you are on the moon.".into(), level: "初中".into() },
-            VocabWord { word: "journey".into(), phonetic: "/ˈdʒɜː.ni/".into(), meaning: "旅程".into(), example: "Life is a long journey.".into(), level: "初中".into() },
-            VocabWord { word: "knowledge".into(), phonetic: "/ˈnɒl.ɪdʒ/".into(), meaning: "知识".into(), example: "Knowledge is power.".into(), level: "初中".into() },
-            VocabWord { word: "literature".into(), phonetic: "/ˈlɪt.ər.ə.tʃər/".into(), meaning: "文学".into(), example: "She loves English literature.".into(), level: "初中".into() },
-            VocabWord { word: "mysterious".into(), phonetic: "/mɪˈstɪə.ri.əs/".into(), meaning: "神秘的".into(), example: "The forest is mysterious at night.".into(), level: "初中".into() },
-            VocabWord { word: "necessary".into(), phonetic: "/ˈnes.ə.ser.i/".into(), meaning: "必要的".into(), example: "Sleep is necessary for health.".into(), level: "初中".into() },
-            VocabWord { word: "opportunity".into(), phonetic: "/ˌɒp.əˈtjuː.nə.ti/".into(), meaning: "机会".into(), example: "This is a great opportunity.".into(), level: "初中".into() },
-
-            // 高中词汇
-            VocabWord { word: "abstract".into(), phonetic: "/ˈæb.strækt/".into(), meaning: "抽象的".into(), example: "Love is an abstract concept.".into(), level: "高中".into() },
-            VocabWord { word: "bureaucracy".into(), phonetic: "/bjʊˈrɒk.rə.si/".into(), meaning: "官僚主义".into(), example: "The bureaucracy slows everything down.".into(), level: "高中".into() },
-            VocabWord { word: "controversial".into(), phonetic: "/ˌkɒn.trəˈvɜː.ʃəl/".into(), meaning: "有争议的".into(), example: "This is a controversial topic.".into(), level: "高中".into() },
-            VocabWord { word: "demonstrate".into(), phonetic: "/ˈdem.ən.streɪt/".into(), meaning: "证明；示范".into(), example: "The experiment demonstrates the theory.".into(), level: "高中".into() },
-            VocabWord { word: "elaborate".into(), phonetic: "/ɪˈlæb.ər.ət/".into(), meaning: "精心的；详细阐述".into(), example: "Could you elaborate on that point?".into(), level: "高中".into() },
-            VocabWord { word: "fundamental".into(), phonetic: "/ˌfʌn.dəˈmen.təl/".into(), meaning: "基本的".into(), example: "This is a fundamental principle.".into(), level: "高中".into() },
-            VocabWord { word: "hypothesis".into(), phonetic: "/haɪˈpɒθ.ə.sɪs/".into(), meaning: "假说".into(), example: "We need to test this hypothesis.".into(), level: "高中".into() },
-            VocabWord { word: "inevitable".into(), phonetic: "/ɪnˈev.ɪ.tə.bəl/".into(), meaning: "不可避免的".into(), example: "Change is inevitable.".into(), level: "高中".into() },
-            VocabWord { word: "justify".into(), phonetic: "/ˈdʒʌs.tɪ.faɪ/".into(), meaning: "证明...正当".into(), example: "How can you justify your actions?".into(), level: "高中".into() },
-            VocabWord { word: "phenomenon".into(), phonetic: "/fɪˈnɒm.ɪ.nən/".into(), meaning: "现象".into(), example: "This is a natural phenomenon.".into(), level: "高中".into() },
-            VocabWord { word: "sophisticated".into(), phonetic: "/səˈfɪs.tɪ.keɪ.tɪd/".into(), meaning: "复杂的；精密的".into(), example: "This is a sophisticated system.".into(), level: "高中".into() },
-            VocabWord { word: "substantial".into(), phonetic: "/səbˈstæn.ʃəl/".into(), meaning: "大量的；实质的".into(), example: "We made substantial progress.".into(), level: "高中".into() },
-
-            // CET4
-            VocabWord { word: "abandon".into(), phonetic: "/əˈbæn.dən/".into(), meaning: "放弃".into(), example: "He abandoned his plan.".into(), level: "CET4".into() },
-            VocabWord { word: "beneficial".into(), phonetic: "/ˌben.ɪˈfɪʃ.əl/".into(), meaning: "有益的".into(), example: "Exercise is beneficial to health.".into(), level: "CET4".into() },
-            VocabWord { word: "comprehensive".into(), phonetic: "/ˌkɒm.prɪˈhen.sɪv/".into(), meaning: "全面的".into(), example: "We need a comprehensive review.".into(), level: "CET4".into() },
-            VocabWord { word: "distinguish".into(), phonetic: "/dɪˈstɪŋ.ɡwɪʃ/".into(), meaning: "区分".into(), example: "Can you distinguish the twins?".into(), level: "CET4".into() },
-            VocabWord { word: "enormous".into(), phonetic: "/ɪˈnɔː.məs/".into(), meaning: "巨大的".into(), example: "The building is enormous.".into(), level: "CET4".into() },
-
-            // CET6
-            VocabWord { word: "ambiguous".into(), phonetic: "/æmˈbɪɡ.ju.əs/".into(), meaning: "模棱两可的".into(), example: "His answer was ambiguous.".into(), level: "CET6".into() },
-            VocabWord { word: "deteriorate".into(), phonetic: "/dɪˈtɪə.ri.ə.reɪt/".into(), meaning: "恶化".into(), example: "His health continued to deteriorate.".into(), level: "CET6".into() },
-            VocabWord { word: "indigenous".into(), phonetic: "/ɪnˈdɪdʒ.ɪ.nəs/".into(), meaning: "本土的".into(), example: "These plants are indigenous to Asia.".into(), level: "CET6".into() },
-            VocabWord { word: "paradox".into(), phonetic: "/ˈpær.ə.dɒks/".into(), meaning: "悖论".into(), example: "It's a paradox of modern life.".into(), level: "CET6".into() },
-            VocabWord { word: "scrutiny".into(), phonetic: "/ˈskruː.tɪ.ni/".into(), meaning: "审查".into(), example: "The plan came under scrutiny.".into(), level: "CET6".into() },
-        ]
+/// English tokens: runs of ASCII letters (len >= 2), lowercased.
+/// Underscores and digits count as word-internal so identifiers like
+/// "zzzqqq_not_a_real_query" stay one token instead of matching "not"/"real".
+fn extract_english_tokens(q_lower: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in q_lower.chars() {
+        if c.is_ascii_alphabetic() || c == '_' || c.is_ascii_digit() {
+            cur.push(c);
+        } else {
+            if cur.len() >= 2 {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.clear();
+        }
     }
-
-    fn builtin_textbooks() -> Vec<TextbookEntry> {
-        vec![
-            TextbookEntry {
-                subject: "语文".into(), grade: "小学三年级".into(),
-                chapter: "古诗三首".into(),
-                content: "《咏柳》唐·贺知章：碧玉妆成一树高，万条垂下绿丝绦。不知细叶谁裁出，二月春风似剪刀。\n《春日》宋·朱熹：胜日寻芳泗水滨，无边光景一时新。等闲识得东风面，万紫千红总是春。".into(),
-            },
-            TextbookEntry {
-                subject: "数学".into(), grade: "小学五年级".into(),
-                chapter: "分数的意义和性质".into(),
-                content: "分数：把单位\"1\"平均分成若干份，表示这样的一份或几份的数叫做分数。分数的基本性质：分数的分子和分母同时乘或除以相同的数（0除外），分数的大小不变。".into(),
-            },
-            TextbookEntry {
-                subject: "英语".into(), grade: "小学六年级".into(),
-                chapter: "Unit 1 How can I get there?".into(),
-                content: "重点句型：Where is the museum? It's near the post office. How can I get there? Turn left at the bookstore. 重点词汇：museum, post office, bookstore, cinema, hospital, turn left/right, go straight".into(),
-            },
-            TextbookEntry {
-                subject: "物理".into(), grade: "初中八年级".into(),
-                chapter: "运动的描述".into(),
-                content: "机械运动：物体位置的变化叫做机械运动。参照物：在研究物体运动还是静止时被选作标准的物体。运动和静止的相对性：同一个物体是运动还是静止，取决于所选的参照物。速度 = 路程 ÷ 时间，v = s/t".into(),
-            },
-            TextbookEntry {
-                subject: "化学".into(), grade: "初中九年级".into(),
-                chapter: "物质的变化和性质".into(),
-                content: "物理变化：没有生成其他物质的变化。化学变化：生成了其他物质的变化。本质区别：是否有新物质生成。物理性质：不需要发生化学变化就表现出来的性质（颜色、状态、气味、熔点、沸点、硬度、密度等）。化学性质：在化学变化中表现出来的性质（可燃性、氧化性等）。".into(),
-            },
-            TextbookEntry {
-                subject: "历史".into(), grade: "初中七年级".into(),
-                chapter: "中国早期人类的代表".into(),
-                content: "元谋人：距今约170万年，是中国境内已确认的最早的古人类。北京人：距今约70万-20万年，已学会使用火，会保存火种。山顶洞人：距今约3万年，已掌握磨光和钻孔技术，懂得人工取火。".into(),
-            },
-            TextbookEntry {
-                subject: "数学".into(), grade: "高中必修一".into(),
-                chapter: "集合与函数".into(),
-                content: "集合：一定范围内某些确定的、不同的对象的全体。集合的表示：列举法、描述法。函数的概念：设A、B是两个非空的数集，如果按照某种确定的对应关系f，使对于集合A中的任意一个数x，在集合B中都有唯一确定的数f(x)和它对应，那么就称f:A→B为从集合A到集合B的一个函数。".into(),
-            },
-            TextbookEntry {
-                subject: "生物".into(), grade: "高中必修一".into(),
-                chapter: "细胞的分子组成".into(),
-                content: "细胞中的元素：大量元素 C、H、O、N、P、S、K、Ca、Mg，微量元素 Fe、Mn、B、Zn、Mo、Cu。细胞中的化合物：无机物（水、无机盐），有机物（糖类、脂质、蛋白质、核酸）。蛋白质是生命活动的主要承担者，核酸是遗传信息的携带者。".into(),
-            },
-        ]
+    if cur.len() >= 2 {
+        out.push(cur);
     }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Chinese candidate tokens: all 2-4 char n-grams of each CJK run.
+/// Stopword-ish grams (question filler) are filtered so "怎么说" doesn't
+/// match every vocab meaning containing "说".
+fn extract_cjk_ngrams(query: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "怎么", "什么", "么说", "怎么说", "是什么", "是什", "意思", "思是", "意思是",
+        "用英", "英语", "语怎", "英文", "文怎", "用英文", "英语怎", "英文怎",
+        "告诉", "诉我", "告诉我", "知道", "道吗", "知道吗", "请问", "帮我", "一下",
+        "这个", "那个", "可以", "能不", "不能", "能不能", "为什", "为什么", "么回",
+        "回事", "么回事", "怎样", "如何", "多少", "哪些", "哪个", "哪里", "是不",
+        "不是", "是不是", "有没", "没有", "有没有", "这个问", "个问题", "问题",
+    ];
+    let mut out = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    let mut flush = |run: &mut Vec<char>, out: &mut Vec<String>| {
+        let chars = std::mem::take(run);
+        let n = chars.len();
+        for len in 2..=4.min(n) {
+            for start in 0..=n - len {
+                let gram: String = chars[start..start + len].iter().collect();
+                if !STOP.contains(&gram.as_str()) {
+                    out.push(gram);
+                }
+            }
+        }
+    };
+    for c in query.chars() {
+        if ('\u{4e00}'..='\u{9fff}').contains(&c) {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+        }
+    }
+    flush(&mut run, &mut out);
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Truncate to at most `max` Unicode scalar values, appending an ellipsis when
@@ -234,9 +241,8 @@ mod tests {
         let kb = KnowledgeBase::new();
         for level in ["小学", "初中", "高中", "CET4", "CET6"] {
             let words = kb.vocab_by_level(level);
-            assert!(!words.is_empty(), "level {} has no vocabulary", level);
             assert!(
-                words.len() >= 5,
+                words.len() >= 100,
                 "level {} has only {} words — too thin to be useful",
                 level,
                 words.len()
@@ -247,17 +253,27 @@ mod tests {
     #[test]
     fn vocab_entries_are_complete() {
         let kb = KnowledgeBase::new();
+        let mut with_phone = 0;
+        let mut with_example = 0;
         for w in &kb.vocab {
             assert!(!w.word.trim().is_empty(), "empty word");
             assert!(!w.meaning.trim().is_empty(), "{} has no meaning", w.word);
-            assert!(!w.example.trim().is_empty(), "{} has no example", w.word);
-            assert!(
-                w.phonetic.starts_with('/') && w.phonetic.ends_with('/'),
-                "{} has a malformed phonetic: {}",
-                w.word,
-                w.phonetic
-            );
+            if !w.phonetic.is_empty() {
+                assert!(
+                    w.phonetic.starts_with('/') && w.phonetic.ends_with('/'),
+                    "{} has a malformed phonetic: {}",
+                    w.word, w.phonetic
+                );
+                with_phone += 1;
+            }
+            if !w.example.trim().is_empty() {
+                with_example += 1;
+            }
         }
+        // Source dictionaries lack phonetics for some phrases/abbreviations;
+        // require strong coverage rather than 100%.
+        assert!(with_phone * 10 >= kb.vocab.len() * 8, "phonetic coverage < 80%");
+        assert!(with_example * 10 >= kb.vocab.len() * 9, "example coverage < 90%");
     }
 
     #[test]
@@ -271,10 +287,38 @@ mod tests {
     }
 
     #[test]
+    fn search_handles_natural_language_questions() {
+        let kb = KnowledgeBase::new();
+        // The whole-sentence substring match used to miss all of these.
+        let hit = kb.search("苹果用英语怎么说");
+        assert!(hit.contains("apple"), "natural query missed apple: {}", hit);
+        let hit = kb.search("environment是什么意思");
+        assert!(hit.contains("环境"), "natural query missed environment: {}", hit);
+        let hit = kb.search("帮我查一下勾股定理");
+        assert!(hit.contains("勾股"), "natural query missed 勾股定理: {}", hit);
+    }
+
+    #[test]
     fn search_finds_textbook_content() {
         let kb = KnowledgeBase::new();
         let hit = kb.search("元谋人");
         assert!(hit.contains("170万年"), "textbook search missed: {}", hit);
+    }
+
+    #[test]
+    fn search_covers_all_subjects() {
+        let kb = KnowledgeBase::new();
+        for (query, needle) in [
+            ("咏柳", "贺知章"),
+            ("光合作用", "叶绿体"),
+            ("欧姆定律", "I=U/R"),
+            ("辛亥革命", "武昌"),
+            ("秦岭淮河", "800"),
+            ("元素周期律", "同周期"),
+        ] {
+            let hit = kb.search(query);
+            assert!(hit.contains(needle), "query {:?} missed {:?}", query, needle);
+        }
     }
 
     #[test]
@@ -295,6 +339,14 @@ mod tests {
         let prompt = kb.build_context_prompt("apple");
         assert!(prompt.contains("知识库"));
         assert!(prompt.contains("苹果"));
+    }
+
+    #[test]
+    fn context_prompt_stays_bounded() {
+        let kb = KnowledgeBase::new();
+        // A query hitting many entries must not blow up the LLM prompt.
+        let prompt = kb.build_context_prompt("的");
+        assert!(prompt.chars().count() < 3000, "prompt too long: {}", prompt.chars().count());
     }
 
     #[test]
@@ -339,11 +391,17 @@ mod tests {
 
     #[test]
     fn every_textbook_entry_is_searchable_without_panicking() {
-        // Each entry's content is >200 chars of CJK, so this exercises the
-        // truncation path for the whole built-in corpus.
+        // Exercise the truncation path across the whole built-in corpus.
+        // Needle = first 3 CJK chars of the content (punctuation-free).
         let kb = KnowledgeBase::new();
         for t in &kb.textbooks {
-            let needle = t.content.chars().take(3).collect::<String>();
+            let needle: String = t.content.chars()
+                .filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c))
+                .take(3)
+                .collect();
+            if needle.chars().count() < 2 {
+                continue;
+            }
             let hit = kb.search(&needle);
             assert!(!hit.is_empty(), "search for {:?} found nothing", needle);
         }

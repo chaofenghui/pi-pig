@@ -24,6 +24,10 @@ shot1.png
 # Third-party SDK binaries (GenieX AAR + deps) — re-downloadable from Maven Central
 /tools/geniex/
 
+# Raw dictionary downloads (90MB, re-downloadable from kajweb/dict + ECDICT);
+# only the converted core/data/*.json are committed
+/core/data/raw/
+
 # OS noise
 Thumbs.db
 Desktop.ini
