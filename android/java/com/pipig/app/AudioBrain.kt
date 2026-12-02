@@ -216,46 +216,6 @@ object AudioBrain {
         return result
     }
 
-    /**
-     * Hear a WAV clip and reply as the pig. Blocking; call from a worker thread.
-     * The model both transcribes and answers in one pass — no separate ASR.
-     */
-    fun hear(wavPath: String, system: String): String {
-        val engine = vlm ?: return "ERR:语音模型还没就绪"
-        return try {
-            val contents = listOf(
-                VlmContent("audio", wavPath),
-                VlmContent("text", "请先用中文逐字转写这段语音，然后以桌面小猪宠物的身份简短口语化回答（1-3句）。"),
-            )
-            val msgs = arrayOf(
-                VlmChatMessage("system", listOf(VlmContent("text", system))),
-                VlmChatMessage("user", contents),
-            )
-            val templated = runBlocking {
-                engine.applyChatTemplate(msgs, null, false).getOrThrow()
-            }
-            val cfg = engine.injectMediaPathsToConfig(msgs, GenerationConfig(maxTokens = 300))
-            // Clear KV cache — audio prompts differ each turn, prefix reuse fails otherwise
-            runBlocking { engine.reset() }
-            val sb = StringBuilder()
-            var err: Throwable? = null
-            runBlocking {
-                engine.generateStreamFlow(templated.formattedText, cfg).collect { r ->
-                    when (r) {
-                        is LlmStreamResult.Token -> sb.append(r.text)
-                        is LlmStreamResult.Error -> err = r.throwable
-                        is LlmStreamResult.Completed -> {}
-                    }
-                }
-            }
-            err?.let { return "ERR:${it.message ?: "推理失败"}" }
-            val text = sb.toString().trim()
-            if (text.isEmpty()) "ERR:模型没有输出" else text
-        } catch (t: Throwable) {
-            "ERR:${t.message ?: t.javaClass.simpleName}"
-        }
-    }
-
     fun shutdown() {
         runCatching { vlm?.close() }
         vlm = null

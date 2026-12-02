@@ -21,7 +21,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /**
- * Photo homework grading: Qwen3-VL-2B (image-capable VLM) via GenieX on the
+ * Photo homework grading: Qwen3-VL-4B (image-capable VLM) via GenieX on the
  * Hexagon NPU. Loaded LAZILY on first photo and RELEASED after each grading
  * turn — three models resident at once (Gemma audio + Qwen text + VL) would
  * exhaust pad memory. Weights stay on disk; reload is the price of coexistence.
