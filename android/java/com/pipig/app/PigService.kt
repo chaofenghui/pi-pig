@@ -90,6 +90,19 @@ class PigService : Service(), Choreographer.FrameCallback {
                 gradePhoto(java.io.File(path))
             }
         }
+        if (intent?.action == ACTION_STUDY_NUDGE) {
+            // reminder tap → tonight's story, one tap from the notification
+            if (!busy && !listening) {
+                busy = true
+                PigNative.setMood(2)
+                Thread {
+                    val reply = dailyStory()
+                    handler.post { finishTurn(reply) }
+                }.start()
+            }
+        }
+        // OEMs drop alarms; re-arm on every service start (idempotent)
+        StudyReminder.sync(this)
         return START_STICKY
     }
 
@@ -127,8 +140,9 @@ class PigService : Service(), Choreographer.FrameCallback {
                 return@Thread
             }
             val (reply, wrongCount) = parsePhotoGrading(raw)
+            val celebrate = awardCelebration("photo")
             handler.post {
-                finishTurn(reply)
+                finishTurn(reply + celebrate)
                 if (wrongCount > 0) {
                     handler.postDelayed({ showBubble("📝 ${wrongCount}道错题已进错题本，说「复习错题」重做！") }, 4000)
                 }
@@ -710,6 +724,7 @@ class PigService : Service(), Choreographer.FrameCallback {
             is PigNative.Intent.StartExercise -> startExerciseTurn(intent.subject, review = false)
             is PigNative.Intent.ReviewMistakes -> startExerciseTurn(intent.subject, review = true)
             PigNative.Intent.MistakeSummary -> mistakeSummary()
+            PigNative.Intent.MyProgress -> PigNative.progressCard()
             PigNative.Intent.PhotoGrade -> {
                 handler.post {
                     startActivity(Intent(this, CaptureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -751,11 +766,31 @@ class PigService : Service(), Choreographer.FrameCallback {
         val correct = !gaveUp && PigNative.checkQuizAnswer(word, guess)
         PigNative.recordQuizResult(word, correct)
         pendingQuiz = null
+        val celebrate = awardCelebration(if (correct) "quiz_right" else "quiz_wrong")
         return if (correct) {
-            "🎉 答对啦！$word = $meaning。明天我再考考它，说「考考我」继续！"
+            "🎉 答对啦！$word = $meaning。$celebrate"
         } else {
-            "😅 $word 的意思是：$meaning。这个词我记到错词本里啦，晚上说「错词故事」听它的故事！"
+            "😅 $word 的意思是：$meaning。这个词我记到错词本里啦，晚上说「错词故事」听它的故事！$celebrate"
         }
+    }
+
+    /** Record XP and build a short celebration suffix (level-up / streak). */
+    private fun awardCelebration(kind: String): String {
+        val raw = PigNative.awardXp(kind)
+        val p = raw.split("|")
+        if (p.size < 4) return ""
+        val xp = p[0].toIntOrNull() ?: 0
+        val levelUp = p[1].toIntOrNull() ?: 0
+        val daily = p[2] == "1"
+        val streak = p[3].toIntOrNull() ?: 0
+        val sb = StringBuilder()
+        if (xp > 0) sb.append("✨+${xp}经验")
+        if (levelUp > 0) {
+            sb.append(" 🎊升级啦！现在是Lv.$levelUp！")
+            handler.post { PigNative.setMood(1) }
+        }
+        if (daily && streak >= 2) sb.append(" 🔥已连续学习${streak}天！")
+        return sb.toString()
     }
 
     // ── all-subject exercises + mistake book ──
@@ -784,10 +819,11 @@ class PigService : Service(), Choreographer.FrameCallback {
         val parts = raw.split("\u001F")
         if (parts.size < 3) return ""
         val (verdict, answer, hint) = Triple(parts[0], parts[1], parts[2])
+        val celebrate = awardCelebration(if (verdict == "correct") "ex_right" else "ex_wrong")
         return if (verdict == "correct") {
-            "🎉 答对啦！答案就是 $answer。这道题我记下了，过几天再考考你～"
+            "🎉 答对啦！答案就是 $answer。$celebrate"
         } else {
-            "😅 不对哦。正确答案是 $answer。提示：$hint。这道题进错题本啦，说「复习错题」再来！"
+            "😅 不对哦。正确答案是 $answer。提示：$hint。这道题进错题本啦，说「复习错题」再来！$celebrate"
         }
     }
 
@@ -810,6 +846,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         val (prompt, fallback) = PigNative.storyPrompt(raw).split("\u001F", limit = 2)
             .let { it[0] to it.getOrElse(1) { "" } }
         val storySystem = "你是会讲英文小故事的可爱小猪家教。只输出故事和总结，不要解释。"
+        val storyAward = awardCelebration("story")
         // cloud first when configured (better stories), streamed; then
         // on-device; template guarantees the child always gets a story.
         if (CloudBrain.configured(this)) {
@@ -821,7 +858,7 @@ class PigService : Service(), Choreographer.FrameCallback {
             VoiceBox.finishStream()
             if (!r.startsWith("ERR:")) {
                 streamedThisTurn = true
-                return r
+                return r + storyAward
             }
         }
         if (LocalBrain.ready) {
@@ -833,10 +870,10 @@ class PigService : Service(), Choreographer.FrameCallback {
             VoiceBox.finishStream()
             if (err == null && sb.isNotEmpty()) {
                 streamedThisTurn = true
-                return sb.toString().trim()
+                return sb.toString().trim() + storyAward
             }
         }
-        return fallback
+        return fallback + storyAward
     }
 
     private fun showBubble(text: String) {
@@ -860,6 +897,7 @@ class PigService : Service(), Choreographer.FrameCallback {
     companion object {
         private val BUBBLE_TOKEN = Object()
         const val ACTION_GRADE_PHOTO = "com.pipig.app.GRADE_PHOTO"
+        const val ACTION_STUDY_NUDGE = "com.pipig.app.STUDY_NUDGE"
         const val EXTRA_IMAGE_PATH = "image_path"
     }
 }

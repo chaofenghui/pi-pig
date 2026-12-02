@@ -16,6 +16,7 @@ use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jint, jboolean, jstring};
 use jni::JNIEnv;
 use pi_pig_core::mistakes::{grade, MistakeBook};
+use pi_pig_core::progress::{LearnActivity, Progress};
 use pi_pig_core::router::{classify, story_prompt, Intent, WordBook};
 use pi_pig_core::{KnowledgeBase, Pig, PigMood};
 use std::sync::Mutex;
@@ -24,6 +25,7 @@ static PIG: Mutex<Option<Pig>> = Mutex::new(None);
 static KB: Mutex<Option<KnowledgeBase>> = Mutex::new(None);
 static BOOK: Mutex<Option<WordBook>> = Mutex::new(None);
 static MISTAKES: Mutex<Option<MistakeBook>> = Mutex::new(None);
+static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
 /// (word, meaning) of a pending quiz turn, set by quiz_word
 static PENDING: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// exercise id of a pending exercise turn
@@ -65,6 +67,10 @@ pub extern "system" fn Java_com_pipig_app_PigNative_reloadKnowledge(
     let mb = if dir.is_empty() { MistakeBook::default() } else { MistakeBook::load(&mpath) };
     log(&format!("mistake book: {} tracked items", mb.items.len()));
     *MISTAKES.lock().unwrap() = Some(mb);
+    let ppath = format!("{}/progress.json", dir.trim_end_matches('/'));
+    let prog = if dir.is_empty() { Progress::default() } else { Progress::load(&ppath) };
+    log(&format!("progress: Lv.{} xp={} streak={}", prog.level, prog.xp, prog.streak));
+    *PROGRESS.lock().unwrap() = Some(prog);
 }
 
 // ── intent routing (all sub-millisecond, no LLM) ──
@@ -88,6 +94,7 @@ pub extern "system" fn Java_com_pipig_app_PigNative_classify(
         Intent::ReviewMistakes { subject } => format!("review|{}", subject.unwrap_or_default()),
         Intent::MistakeSummary => "summary".into(),
         Intent::PhotoGrade => "photo".into(),
+        Intent::MyProgress => "progress".into(),
         Intent::DailyStory => "story".into(),
         Intent::DateTime => "datetime".into(),
         Intent::Knowledge => "chat".into(), // knowledge questions ride the chat path (KB context)
@@ -373,6 +380,56 @@ pub extern "system" fn Java_com_pipig_app_PigNative_recordPhotoMistake(
     if !dir.is_empty() {
         b.save(&path);
     }
+}
+
+/// Record a learning activity into the progress book and persist.
+/// kind: "voice"|"quiz_right"|"quiz_wrong"|"ex_right"|"ex_wrong"|"photo"|"story"
+/// Returns "xp|levelup|daily|streak" (levelup 0 = none) for the UI to celebrate.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_awardXp(
+    mut env: JNIEnv,
+    _class: JClass,
+    kind: JString,
+) -> jstring {
+    let k: String = env.get_string(&kind).map(|v| v.into()).unwrap_or_default();
+    let act = match k.as_str() {
+        "quiz_right" => LearnActivity::QuizCorrect,
+        "quiz_wrong" => LearnActivity::QuizWrong,
+        "ex_right" => LearnActivity::ExerciseRight,
+        "ex_wrong" => LearnActivity::ExerciseWrong,
+        "photo" => LearnActivity::PhotoGraded,
+        "story" => LearnActivity::StoryListened,
+        _ => LearnActivity::VoiceTurn,
+    };
+    let mut guard = PROGRESS.lock().unwrap();
+    let p = guard.get_or_insert_with(Progress::default);
+    let award = p.apply(act);
+    let dir = BOOK_DIR.lock().unwrap().clone();
+    // BOOK_DIR is .../book.json — progress lives next to it
+    if let Some(parent) = std::path::Path::new(&dir).parent() {
+        let path = parent.join("progress.json");
+        p.save(path.to_str().unwrap_or("progress.json"));
+    }
+    let out = format!(
+        "{}|{}|{}|{}",
+        award.xp_gained,
+        award.new_level.unwrap_or(0),
+        if award.daily_first { 1 } else { 0 },
+        award.streak
+    );
+    env.new_string(out).unwrap().into_raw()
+}
+
+/// Child-facing progress card for "我的进度".
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_progressCard(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let guard = PROGRESS.lock().unwrap();
+    let fallback = Progress::default();
+    let p = guard.as_ref().unwrap_or(&fallback);
+    env.new_string(p.card()).unwrap().into_raw()
 }
 
 /// Mistake summary for "错题整理": "subject|chapter|wrong|due;…" top 8.

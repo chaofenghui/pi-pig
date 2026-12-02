@@ -118,6 +118,56 @@ class MainActivity : Activity() {
             }
         })
 
+        // ── daily study reminder (guardian opt-in) ──
+        val reminderOn = android.widget.CheckBox(this).apply {
+            text = "⏰ 每天提醒学习（打卡保连续，听错词故事）"
+            isChecked = StudyReminder.enabled(this@MainActivity)
+        }
+        root.addView(reminderOn)
+        val hours = arrayOf("17:00", "18:00", "19:00", "20:00", "21:00")
+        val hourPicker = android.widget.Spinner(this)
+        hourPicker.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, hours)
+        hourPicker.setSelection((StudyReminder.hour(this) - 17).coerceIn(0, 4))
+        root.addView(hourPicker)
+        reminderOn.setOnCheckedChangeListener { _, checked ->
+            prefs.edit()
+                .putBoolean(StudyReminder.KEY_ENABLED, checked)
+                .putInt(StudyReminder.KEY_HOUR, 17 + hourPicker.selectedItemPosition)
+                .apply()
+            StudyReminder.sync(this@MainActivity)
+            if (checked && Build.VERSION.SDK_INT >= 33) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
+            }
+        }
+        hourPicker.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: android.widget.AdapterView<*>?, v: android.view.View?, pos: Int, id: Long) {
+                prefs.edit().putInt(StudyReminder.KEY_HOUR, 17 + pos).apply()
+                StudyReminder.sync(this@MainActivity)
+            }
+            override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
+        }
+
+        // ── OEM keep-alive: battery-optimization whitelist ──
+        // MagicOS/MIUI/ColorOS kill background services aggressively; the
+        // whitelist is the one lever an app can pull itself. Auto-start
+        // settings are OEM-specific and need manual guidance (toast below).
+        root.addView(Button(this).apply {
+            text = "🔋 允许后台运行（防止小猪被系统杀掉）"
+            setOnClickListener {
+                try {
+                    val pm = getSystemService(android.os.PowerManager::class.java)
+                    if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                        startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:$packageName")))
+                    } else {
+                        Toast.makeText(this@MainActivity, "已在白名单里啦！若仍被杀，请在系统设置里允许小猪「自启动」", Toast.LENGTH_LONG).show()
+                    }
+                } catch (t: Throwable) {
+                    Toast.makeText(this@MainActivity, "请在系统设置→电池→应用耗电管理里允许小猪后台运行", Toast.LENGTH_LONG).show()
+                }
+            }
+        })
+
         // Voice picker: the engine's Chinese voices, with a preview button.
         // Naturalness matters most for a tutor — let the child pick the one
         // they like listening to.

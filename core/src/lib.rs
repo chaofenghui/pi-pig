@@ -3,9 +3,11 @@ use std::time::{Duration, Instant};
 
 pub mod knowledge;
 pub mod mistakes;
+pub mod progress;
 pub mod router;
 pub use knowledge::KnowledgeBase;
 pub use mistakes::{grade, Exercise, MistakeBook};
+pub use progress::{LearnActivity, Progress};
 pub use router::{classify, story_prompt, Intent, WordBook};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
