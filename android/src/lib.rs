@@ -240,15 +240,17 @@ pub extern "system" fn Java_com_pipig_app_PigNative_storyPrompt(
 // ── all-subject exercises + mistake book ──
 
 /// Pick an exercise: due mistakes of the subject first, then a fresh random
-/// one. Returns "id\u{1F}subject\u{1F}question" or "".
+/// one of the child's grade band. Returns "id\u{1F}subject\u{1F}question" or "".
 #[no_mangle]
 pub extern "system" fn Java_com_pipig_app_PigNative_pickExercise(
     mut env: JNIEnv,
     _class: JClass,
     subject: JString,
     review: jboolean,
+    grade: JString,
 ) -> jstring {
     let subj: String = env.get_string(&subject).map(|v| v.into()).unwrap_or_default();
+    let grade: String = env.get_string(&grade).map(|v| v.into()).unwrap_or_default();
     let kb = KB.lock().unwrap();
     let fallback = KnowledgeBase::new();
     let kb = kb.as_ref().unwrap_or(&fallback);
@@ -270,10 +272,24 @@ pub extern "system" fn Java_com_pipig_app_PigNative_pickExercise(
         // review requested but nothing due
         return env.new_string(empty).unwrap().into_raw();
     }
-    // fresh exercise of the subject (or any)
-    let pool: Vec<&pi_pig_core::mistakes::Exercise> = kb.exercises.iter()
-        .filter(|e| subj.is_empty() || e.subject == subj)
+    // fresh exercise of the subject (or any), preferring the child's grade
+    let grade_match = |e: &pi_pig_core::mistakes::Exercise| -> bool {
+        match grade.as_str() {
+            "初中" => e.grade == "初中",
+            "高中" => e.grade == "高中",
+            "" => true,
+            g => e.grade == g, // 三年级…六年级 exact
+        }
+    };
+    let mut pool: Vec<&pi_pig_core::mistakes::Exercise> = kb.exercises.iter()
+        .filter(|e| (subj.is_empty() || e.subject == subj) && grade_match(e))
         .collect();
+    if pool.is_empty() {
+        // no grade-matched exercises → widen to the subject, then anything
+        pool = kb.exercises.iter()
+            .filter(|e| subj.is_empty() || e.subject == subj)
+            .collect();
+    }
     if pool.is_empty() {
         return env.new_string(empty).unwrap().into_raw();
     }

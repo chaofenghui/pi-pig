@@ -25,10 +25,8 @@ import java.net.URL
 object CloudBrain {
     private const val TAG = "PiPigCloud"
 
-    fun configured(ctx: Context): Boolean {
-        val prefs = ctx.getSharedPreferences("pipig", Context.MODE_PRIVATE)
-        return !prefs.getString("api_key", "").isNullOrEmpty()
-    }
+    fun configured(ctx: Context): Boolean =
+        SecurePrefs.apiKey(ctx).isNotEmpty() && ChildSafety.cloudAllowed(ctx)
 
     /**
      * Streaming chat. [onToken] fires per delta (worker thread). Returns the
@@ -43,7 +41,7 @@ object CloudBrain {
         onToken: (String) -> Unit,
     ): String {
         val prefs = ctx.getSharedPreferences("pipig", Context.MODE_PRIVATE)
-        val apiKey = prefs.getString("api_key", "") ?: ""
+        val apiKey = SecurePrefs.apiKey(ctx)
         if (apiKey.isEmpty()) return "ERR:未配置云端API"
         val baseUrl = (prefs.getString("base_url", "https://api.deepseek.com/v1") ?: "https://api.deepseek.com/v1").trimEnd('/')
         val model = prefs.getString("model", "deepseek-chat") ?: "deepseek-chat"

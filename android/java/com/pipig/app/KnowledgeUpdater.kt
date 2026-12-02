@@ -11,12 +11,14 @@ import java.util.concurrent.Executors
  * Auto-updates the knowledge base (vocab.json / textbooks.json) from the
  * project's GitHub repo — no user action, no file transfer.
  *
- * Flow: on service start (and at most once per day) download both files to
- * *.tmp, validate them as non-empty JSON arrays, then atomically rename over
- * the live files and call PigNative.reloadKnowledge(dir). Any failure keeps
- * the previous data; the Rust side additionally falls back to the compiled-in
- * copy if a file is missing or corrupt, so a bad download can never brick
- * the pig.
+ * Flow: on service start (and at most once per day) download manifest.json,
+ * VERIFY its RSA-SHA256 signature against the public key shipped in assets,
+ * then download each data file and check its SHA-256 against the signed
+ * manifest before the atomic swap + PigNative.reloadKnowledge(dir). A
+ * hijacked mirror can no longer inject content: unsigned or hash-mismatched
+ * files are rejected outright. Any failure keeps the previous data; the Rust
+ * side additionally falls back to the compiled-in copy if a file is missing
+ * or corrupt, so a bad download can never brick the pig.
  *
  * Mirrors: raw.githubusercontent.com first, then gh-proxy style mirrors for
  * networks where GitHub raw is unreachable (China).
@@ -76,34 +78,71 @@ object KnowledgeUpdater {
         }
     }
 
-    /** Download + validate + swap. Returns true if any file changed. */
+    /** Download + verify signature + hashes + swap. Returns true if any file changed. */
     private fun update(ctx: Context): Boolean {
         val target = dir(ctx)
+        // 1. signed manifest — the trust anchor for everything below
+        val manifestBytes = download("manifest.json", minSize = 128)
+            ?: throw IllegalStateException("无法下载签名清单")
+        val manifest = org.json.JSONObject(String(manifestBytes, Charsets.UTF_8))
+        val filesObj = manifest.getJSONObject("files")
+        val sig = android.util.Base64.decode(manifest.getString("sig"), android.util.Base64.NO_WRAP)
+        // canonical body must match tools/sign_kb.py: sorted keys, compact
+        val keys = filesObj.keys().asSequence().sorted().toList()
+        val canonical = keys.joinToString(",", "{", "}") { "\"$it\":\"${filesObj.getString(it)}\"" }
+        if (!verifySignature(canonical.toByteArray(Charsets.UTF_8), sig, ctx)) {
+            throw SecurityException("知识库签名验证失败 — 拒绝更新")
+        }
+        // 2. each file: download, hash-check against the SIGNED manifest, swap
         var anyChanged = false
-        for (name in FILES) {
-            val fresh = download(name) ?: continue // all mirrors failed → keep old
+        for (name in keys) {
+            val expected = filesObj.getString(name)
+            val fresh = download(name) ?: continue
+            val actual = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(fresh).joinToString("") { "%02x".format(it) }
+            if (actual != expected) {
+                Log.w(TAG, "$name rejected: sha256 mismatch (mirror tampered?)")
+                continue
+            }
             if (!looksLikeJsonArray(fresh)) {
                 Log.w(TAG, "$name rejected: not a non-empty JSON array")
                 continue
             }
             val live = File(target, name)
             if (live.exists() && live.readBytes().contentEquals(fresh)) continue
-            // atomic-ish swap: write tmp next to target, then rename over
             val tmp = File(target, "$name.tmp")
             tmp.writeBytes(fresh)
             if (live.exists()) live.delete()
             if (!tmp.renameTo(live)) {
-                // rename can fail across weird filesystems; fall back to copy
                 tmp.copyTo(live, overwrite = true)
                 tmp.delete()
             }
             anyChanged = true
-            Log.i(TAG, "$name updated (${fresh.size} bytes)")
+            Log.i(TAG, "$name updated + verified (${fresh.size} bytes)")
         }
         return anyChanged
     }
 
-    private fun download(name: String): ByteArray? {
+    /** RSA-SHA256 verify with the public key bundled in APK assets. */
+    private fun verifySignature(body: ByteArray, sig: ByteArray, ctx: Context): Boolean {
+        return try {
+            val pem = ctx.assets.open("kb_signing_pub.pem").bufferedReader().use { it.readText() }
+            val b64 = pem.replace("-----BEGIN PUBLIC KEY-----", "")
+                .replace("-----END PUBLIC KEY-----", "").replace("\\s".toRegex(), "")
+            val keyBytes = android.util.Base64.decode(b64, android.util.Base64.NO_WRAP)
+            val pub = java.security.KeyFactory.getInstance("RSA")
+                .generatePublic(java.security.spec.X509EncodedKeySpec(keyBytes))
+            java.security.Signature.getInstance("SHA256withRSA").apply {
+                initVerify(pub)
+                update(body)
+            }.verify(sig)
+        } catch (t: Throwable) {
+            Log.e(TAG, "signature verify error", t)
+            false
+        }
+    }
+
+    private fun download(name: String, minSize: Int = 1024): ByteArray? {
         for (base in BASES) {
             try {
                 val conn = URL(base + name).openConnection() as HttpURLConnection
@@ -114,9 +153,7 @@ object KnowledgeUpdater {
                 try {
                     if (conn.responseCode != 200) continue
                     val bytes = conn.inputStream.use { it.readBytes() }
-                    // sanity: vocab is ~1.2MB, textbooks ~90KB; anything tiny
-                    // is an error page, not data
-                    if (bytes.size < 1024) continue
+                    if (bytes.size < minSize) continue
                     return bytes
                 } finally {
                     conn.disconnect()

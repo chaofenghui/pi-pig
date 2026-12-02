@@ -52,7 +52,7 @@ object PigNative {
 
     // ── all-subject exercises + mistake book ──
     /** "id\u001Fsubject\u001Fquestion" ("" if none); review=true only due mistakes. */
-    external fun pickExercise(subject: String, review: Boolean): String
+    external fun pickExercise(subject: String, review: Boolean, grade: String): String
     /** "correct|wrong\u001Fanswer\u001Fhint" for the pending exercise; records result. */
     external fun gradeExercise(guess: String): String
     /** "subject|chapter|wrong|due;…" summary. */

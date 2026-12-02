@@ -184,6 +184,34 @@ class PigService : Service(), Choreographer.FrameCallback {
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
         buildOverlay()
 
+        // Rotation / split-screen / fold: displayMetrics change under us.
+        // Re-init the pig's world and reposition the overlay window, or the
+        // pig wanders off-screen with stale coordinates.
+        registerComponentCallbacks(object : android.content.ComponentCallbacks {
+            override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+                handler.post {
+                    val m = resources.displayMetrics
+                    if (m.widthPixels != screenW || m.heightPixels != screenH) {
+                        screenW = m.widthPixels
+                        screenH = m.heightPixels
+                        PigNative.init(screenW, screenH, (m.density * 110).toInt())
+                        params.width = PigNative.pigW()
+                        params.height = PigNative.pigH() + bubbleHeadroom
+                        params.x = PigNative.pigX()
+                        params.y = PigNative.pigY() - bubbleHeadroom
+                        lastWindowX = Int.MIN_VALUE; lastWindowY = Int.MIN_VALUE
+                        try { wm.updateViewLayout(overlay, params) } catch (_: Exception) {}
+                        android.util.Log.i("PiPig", "screen changed: ${screenW}x${screenH}")
+                    }
+                }
+            }
+            override fun onLowMemory() {
+                // release the lazily-loaded vision model first — it's the
+                // biggest optional resident
+                VisionBrain.release()
+            }
+        })
+
         // VoiceBox owns TTS from now on: streaming sentence-by-sentence,
         // selectable voices. The service only tracks "is speaking" for the
         // continuous-mode re-arm logic.
@@ -314,7 +342,7 @@ class PigService : Service(), Choreographer.FrameCallback {
                         if (continuous && !listening && !busy && !ttsSpeaking) startListening()
                     } else {
                         val prefs = getSharedPreferences("pipig", MODE_PRIVATE)
-                        val hasCloud = prefs.getString("api_key", "")!!.isNotEmpty()
+                        val hasCloud = SecurePrefs.apiKey(this).isNotEmpty()
                         if (!AudioBrain.ready && !LocalBrain.ready && !hasCloud) {
                             val st = AudioBrain.statusLine().ifEmpty { LocalBrain.statusLine() }
                             showBubble(st.ifEmpty { "⏳ 端侧大脑启动中…" })
@@ -475,6 +503,8 @@ class PigService : Service(), Choreographer.FrameCallback {
     private fun answerWithKnowledge(text: String): String {
         streamedThisTurn = false
         var system = "你是桌面小猪宠物 Pi Pig 🐷，一只可爱温暖的小猪。说话要带语气词，比如'嗯嗯''哇''嘿嘿''呀''哦'，像小朋友一样活泼。用中文口语回答，最多2句话，适合语音朗读，不要列表和Markdown。认真听用户的问题，直接回答，不要说无关的话。"
+        val grade = getSharedPreferences("pipig", MODE_PRIVATE).getString("grade", "三年级") ?: "三年级"
+        system += "\n用户是${grade}的学生，讲解要符合这个年级的认知水平，用词简单，多用生活例子。"
         val kb = PigNative.knowledgeContext(text)
         if (kb.isNotEmpty()) system += "\n\n" + kb
 
@@ -535,8 +565,14 @@ class PigService : Service(), Choreographer.FrameCallback {
 
     private fun finishTurn(reply: String) {
         busy = false
-        val isError = reply.startsWith("ERR:")
-        val shown = if (isError) reply.removePrefix("ERR:") else reply
+        // child-safety backstop: never show/speak blocked content
+        val safeReply = if (!reply.startsWith("ERR:") && ChildSafety.unsafeOutput(reply)) {
+            streamedThisTurn = false
+            VoiceBox.stop()
+            ChildSafety.BLOCKED_REPLY
+        } else reply
+        val isError = safeReply.startsWith("ERR:")
+        val shown = if (isError) safeReply.removePrefix("ERR:") else safeReply
         showBubble(if (isError) shown else "🐷 $shown")
         PigNative.setMood(if (isError) 0 else 1)
         // streaming turns already fed VoiceBox token-by-token — don't re-speak
@@ -657,6 +693,8 @@ class PigService : Service(), Choreographer.FrameCallback {
      *  - Chat/Knowledge → LLM with knowledge-base context (streamed)
      */
     private fun routeAndAnswer(text: String): String {
+        // child-safety: never relay harmful requests to any model
+        if (ChildSafety.unsafeInput(text)) return ChildSafety.BLOCKED_REPLY
         // voice switch command — handled before Rust routing (UI concern)
         if (text.contains("换声音") || text.contains("换个声音") || text.contains("换一个声音")) {
             val label = VoiceBox.nextVoice(this)
@@ -693,7 +731,13 @@ class PigService : Service(), Choreographer.FrameCallback {
     private var pendingExercise: String? = null // exercise id
 
     private fun startQuizTurn(level: String?): String {
-        val lvl = level ?: "小学"
+        // grade adaptation: no explicit level → map the child's grade setting
+        val grade = getSharedPreferences("pipig", MODE_PRIVATE).getString("grade", "三年级") ?: "三年级"
+        val lvl = level ?: when (grade) {
+            "初中" -> "初中"
+            "高中" -> "高中"
+            else -> "小学"
+        }
         val pair = PigNative.quizWord(lvl)
         if (pair.isEmpty()) return "这个级别暂时没有词了，换个级别试试？"
         val (word, meaning) = pair.split("|", limit = 2).let { it[0] to it.getOrElse(1) { "" } }
@@ -716,7 +760,9 @@ class PigService : Service(), Choreographer.FrameCallback {
 
     // ── all-subject exercises + mistake book ──
     private fun startExerciseTurn(subject: String?, review: Boolean): String {
-        val raw = PigNative.pickExercise(subject ?: "", review)
+        // grade adaptation: prefer exercises of the child's grade band
+        val grade = getSharedPreferences("pipig", MODE_PRIVATE).getString("grade", "三年级") ?: "三年级"
+        val raw = PigNative.pickExercise(subject ?: "", review, grade)
         if (raw.isEmpty()) {
             return if (review) {
                 "🎉 太棒了，现在没有到期的错题！继续保持，或者来道新题练练？"

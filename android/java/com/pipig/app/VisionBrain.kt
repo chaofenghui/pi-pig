@@ -55,6 +55,10 @@ object VisionBrain {
     /** Begin download/load in the background; safe to call repeatedly. */
     @Synchronized
     fun start(ctx: Context) {
+        if (!DeviceTier.onDeviceCapable) {
+            state = "failed"
+            return
+        }
         if (starting || state == "ready" || state == "downloading" || state == "loading") return
         starting = true
         state = "loading"
@@ -95,7 +99,7 @@ object VisionBrain {
                             mmproj_path = mmproj,
                             config = ModelConfig(nCtx = 4096),
                             runtime_id = "llama_cpp",
-                            compute_unit = null,
+                            compute_unit = DeviceTier.computeUnit,
                         )
                     )
                     .build()

@@ -33,7 +33,8 @@ import kotlinx.coroutines.runBlocking
  */
 object LocalBrain {
     private const val TAG = "PiPigBrain"
-    const val MODEL = "unsloth/Qwen3-4B-Instruct-2507-GGUF"
+    /** Tier-sized: 4B on flagship NPU, 1.7B on the GPU path. */
+    val MODEL: String get() = DeviceTier.textModel
     private const val PRECISION = "Q4_0"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -57,6 +58,10 @@ object LocalBrain {
     /** Idempotent; safe to call on every service start. */
     @Synchronized
     fun start(ctx: Context) {
+        if (!DeviceTier.onDeviceCapable) {
+            state = "failed"; detail = "此设备不支持端侧模型，请配置云端API"
+            return
+        }
         if (starting || state == "ready" || state == "downloading" || state == "loading") return
         starting = true
         state = "loading"; detail = ""
@@ -96,7 +101,7 @@ object LocalBrain {
                             model_path = p.model_path,
                             config = ModelConfig(nCtx = 4096),
                             runtime_id = "llama_cpp",
-                            compute_unit = null, // null → Hexagon NPU on Snapdragon
+                            compute_unit = DeviceTier.computeUnit,
                         )
                     )
                     .build()

@@ -44,6 +44,34 @@ class MainActivity : Activity() {
         }
         root.addView(mirror)
 
+        // ── grade picker: quizzes/exercises filter by the child's grade ──
+        root.addView(TextView(this).apply { text = "🎓 孩子的年级（测验和出题按此适配）"; textSize = 13f; setPadding(0, pad / 2, 0, 0) })
+        val grades = arrayOf("三年级", "四年级", "五年级", "六年级", "初中", "高中")
+        val gradeSpinner = android.widget.Spinner(this)
+        gradeSpinner.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, grades)
+        gradeSpinner.setSelection(grades.indexOf(prefs.getString("grade", "三年级")).coerceAtLeast(0))
+        root.addView(gradeSpinner)
+
+        // ── guardian consent (child-privacy compliance gate) ──
+        root.addView(TextView(this).apply {
+            text = "👨‍👩‍👧 家长确认（首次必读）"
+            textSize = 13f; setPadding(0, pad, 0, 0)
+        })
+        root.addView(TextView(this).apply {
+            text = "本应用会录制孩子的语音用于识别。默认全部在设备本地处理，不上传。若启用云端增强，转写后的文字（不含音频）会发送到您配置的 API 服务商。请家长阅读并同意后使用。"
+            textSize = 12f
+        })
+        val consent = android.widget.CheckBox(this).apply {
+            text = "我是家长/监护人，已阅读并同意上述说明"
+            isChecked = ChildSafety.consented(this@MainActivity)
+        }
+        root.addView(consent)
+        val cloudOk = android.widget.CheckBox(this).apply {
+            text = "允许云端增强（需填 API Key；仅发送文字，不发送录音）"
+            isChecked = ChildSafety.cloudAllowed(this@MainActivity)
+        }
+        root.addView(cloudOk)
+
         fun field(label: String, key: String, default: String, password: Boolean = false): EditText {
             root.addView(TextView(this).apply { text = label; textSize = 13f; setPadding(0, pad / 2, 0, 0) })
             return EditText(this).apply {
@@ -53,18 +81,24 @@ class MainActivity : Activity() {
             }
         }
         val url = field("Base URL（可选：云端备用接口）", "base_url", "https://api.deepseek.com/v1")
-        val key = field("API Key（可选：不填则纯端侧）", "api_key", "", password = true)
+        val key = field("API Key（可选：不填则纯端侧；加密存储）", "api_key_display", SecurePrefs.apiKey(this), password = true)
         val model = field("云端模型（可选）", "model", "deepseek-chat")
 
         root.addView(Button(this).apply {
             text = "保存并启动小猪"
             setOnClickListener {
+                if (!consent.isChecked) {
+                    Toast.makeText(this@MainActivity, "请家长先勾选同意说明，再启动小猪", Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                ChildSafety.recordConsent(this@MainActivity, cloudOk.isChecked)
                 prefs.edit()
                     .putString("base_url", url.text.toString().trim())
-                    .putString("api_key", key.text.toString().trim())
                     .putString("model", model.text.toString().trim())
+                    .putString("grade", grades[gradeSpinner.selectedItemPosition])
                     .putString("model_source", if (mirror.isChecked) "ms" else "hf")
                     .apply()
+                SecurePrefs.put(this@MainActivity, "api_key", key.text.toString().trim())
                 if (!Settings.canDrawOverlays(this@MainActivity)) {
                     Toast.makeText(this@MainActivity, "请允许「显示在其他应用上层」，小猪才能出现在桌面", Toast.LENGTH_LONG).show()
                     startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
@@ -156,8 +190,11 @@ class MainActivity : Activity() {
 
         // Permission granted → straight to the pig (on-device brain needs no key).
         // Pass force_settings=true (adb or long-press shortcut) to always show settings.
+        // Consent gate: never auto-start before the guardian agreed (upgrades
+        // from pre-consent versions land here and must see the checkbox).
         if (!intent.getBooleanExtra("force_settings", false) &&
-            prefs.getBoolean("setup_done", false) && Settings.canDrawOverlays(this)) {
+            prefs.getBoolean("setup_done", false) && ChildSafety.consented(this) &&
+            Settings.canDrawOverlays(this)) {
             startPig()
             finish()
         }

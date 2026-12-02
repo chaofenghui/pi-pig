@@ -64,6 +64,10 @@ object AudioBrain {
 
     @Synchronized
     fun start(ctx: Context) {
+        if (!DeviceTier.onDeviceCapable) {
+            state = "failed"; detail = "此设备不支持端侧语音"
+            return
+        }
         if (starting || state == "ready" || state == "downloading" || state == "loading") return
         starting = true
         state = "loading"; detail = ""
@@ -134,7 +138,7 @@ object AudioBrain {
                     mmproj_path = mmproj,
                     config = ModelConfig(nCtx = 4096),
                     runtime_id = "llama_cpp",
-                    compute_unit = null, // NPU
+                    compute_unit = DeviceTier.computeUnit,
                 )
             )
             .build()
