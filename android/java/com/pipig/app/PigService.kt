@@ -523,7 +523,7 @@ class PigService : Service(), Choreographer.FrameCallback {
     private fun answerWithKnowledge(text: String): String {
         streamedThisTurn = false
         var system = "你是桌面小猪宠物 Pi Pig 🐷，一只可爱温暖的小猪，也是小朋友的学习伙伴和好朋友。说话要带语气词，比如'嗯嗯''哇''嘿嘿''呀''哦'，像小朋友一样活泼。用中文口语回答，最多2句话，适合语音朗读，不要列表和Markdown。认真听用户的问题，直接回答，不要说无关的话。"
-        val grade = getSharedPreferences("pipig", MODE_PRIVATE).getString("grade", "三年级") ?: "三年级"
+        val grade = currentGrade()
         system += "\n用户是${grade}的学生，讲解要符合这个年级的认知水平，用词简单，多用生活例子。"
         // companion memory: who the child is + values guidance (all local)
         val mem = PigNative.memoryContext()
@@ -753,6 +753,7 @@ class PigService : Service(), Choreographer.FrameCallback {
             is PigNative.Intent.ReviewMistakes -> startExerciseTurn(intent.subject, review = true)
             PigNative.Intent.MistakeSummary -> mistakeSummary()
             PigNative.Intent.MyProgress -> PigNative.progressCard()
+            is PigNative.Intent.SwitchChild -> switchChild(intent.name)
             PigNative.Intent.PhotoGrade -> {
                 handler.post {
                     startActivity(Intent(this, CaptureActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -769,13 +770,37 @@ class PigService : Service(), Choreographer.FrameCallback {
         }
     }
 
+    /** Active child's grade: profile first, settings fallback. */
+    private fun currentGrade(): String {
+        val g = PigNative.activeGrade()
+        return g.ifEmpty {
+            getSharedPreferences("pipig", MODE_PRIVATE).getString("grade", "三年级") ?: "三年级"
+        }
+    }
+
+    /** Switch to a sibling's profile; all per-child state reloads in Rust. */
+    private fun switchChild(name: String): String {
+        val r = PigNative.switchProfile(name)
+        if (r.isEmpty()) {
+            return "我还不认识叫${name}的小朋友哦～让爸爸妈妈在设置里给你建个档案吧！"
+        }
+        val p = r.split("|")
+        val childName = p.getOrElse(1) { name }
+        val grade = p.getOrElse(2) { "" }
+        // drop any in-flight conversation context from the previous child
+        history.clear()
+        pendingQuiz = null
+        pendingExercise = null
+        return "嗨，$childName！我是小猪皮皮～${if (grade.isNotEmpty()) "你是${grade}的小朋友对吧？" else ""}你的错题本和进度我都记得哦，我们开始吧！"
+    }
+
     // ── quiz + word book (SM-2) ──
     private var pendingQuiz: Pair<String, String>? = null // word to meaning
     private var pendingExercise: String? = null // exercise id
 
     private fun startQuizTurn(level: String?): String {
         // grade adaptation: no explicit level → map the child's grade setting
-        val grade = getSharedPreferences("pipig", MODE_PRIVATE).getString("grade", "三年级") ?: "三年级"
+        val grade = currentGrade()
         val lvl = level ?: when (grade) {
             "初中" -> "初中"
             "高中" -> "高中"
@@ -826,7 +851,7 @@ class PigService : Service(), Choreographer.FrameCallback {
     // ── all-subject exercises + mistake book ──
     private fun startExerciseTurn(subject: String?, review: Boolean): String {
         // grade adaptation: prefer exercises of the child's grade band
-        val grade = getSharedPreferences("pipig", MODE_PRIVATE).getString("grade", "三年级") ?: "三年级"
+        val grade = currentGrade()
         val raw = PigNative.pickExercise(subject ?: "", review, grade)
         if (raw.isEmpty()) {
             return if (review) {

@@ -52,6 +52,80 @@ class MainActivity : Activity() {
         gradeSpinner.setSelection(grades.indexOf(prefs.getString("grade", "三年级")).coerceAtLeast(0))
         root.addView(gradeSpinner)
 
+        // ── child profiles: multi-child households ──
+        // Each child gets isolated memory/mistakes/progress. The child says
+        // "我是小明" to switch; guardian manages the list here.
+        root.addView(TextView(this).apply {
+            text = "👧👦 孩子档案（多个孩子各自独立记忆/错题/进度）"
+            textSize = 13f; setPadding(0, pad, 0, 0)
+        })
+        val profileList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(profileList)
+        fun refreshProfiles() {
+            profileList.removeAllViews()
+            val raw = PigNative.listProfiles()
+            if (raw.isEmpty()) {
+                profileList.addView(TextView(this).apply {
+                    text = "还没有档案。添加后孩子说「我是XX」即可切换。"
+                    textSize = 12f
+                })
+                return
+            }
+            for (row in raw.split(";")) {
+                val p = row.split("|")
+                if (p.size < 4) continue
+                val id = p[0]; val name = p[1]; val grade = p[2]; val active = p[3] == "1"
+                val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                line.addView(Button(this).apply {
+                    text = (if (active) "✅ " else "") + "$name（$grade）"
+                    setOnClickListener {
+                        PigNative.switchProfile(id)
+                        refreshProfiles()
+                        Toast.makeText(this@MainActivity, "已切换到$name", Toast.LENGTH_SHORT).show()
+                    }
+                })
+                line.addView(Button(this).apply {
+                    text = "删除"
+                    setOnClickListener {
+                        android.app.AlertDialog.Builder(this@MainActivity)
+                            .setTitle("删除档案")
+                            .setMessage("删除${name}的档案会同时删除TA的记忆、错题本和进度，无法恢复。确定吗？")
+                            .setPositiveButton("删除") { _, _ ->
+                                PigNative.removeProfile(id)
+                                refreshProfiles()
+                            }
+                            .setNegativeButton("取消", null)
+                            .show()
+                    }
+                })
+                profileList.addView(line)
+            }
+        }
+        val newName = EditText(this).apply { hint = "孩子名字（如：小明）" }
+        root.addView(newName)
+        val newGrade = android.widget.Spinner(this)
+        newGrade.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, grades)
+        root.addView(newGrade)
+        root.addView(Button(this).apply {
+            text = "➕ 添加孩子档案"
+            setOnClickListener {
+                val n = newName.text.toString().trim()
+                if (n.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "请先填名字", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val r = PigNative.addProfile(n, grades[newGrade.selectedItemPosition])
+                if (r.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "名字重复或太长啦", Toast.LENGTH_SHORT).show()
+                } else {
+                    newName.setText("")
+                    refreshProfiles()
+                    Toast.makeText(this@MainActivity, "已添加$n，让TA说「我是$n」就能切换", Toast.LENGTH_LONG).show()
+                }
+            }
+        })
+        refreshProfiles()
+
         // ── guardian consent (child-privacy compliance gate) ──
         root.addView(TextView(this).apply {
             text = "👨‍👩‍👧 家长确认（首次必读）"

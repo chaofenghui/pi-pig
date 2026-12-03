@@ -31,6 +31,7 @@ object PigNative {
         const val SUMMARY = "summary"
         const val PHOTO = "photo"
         const val PROGRESS = "progress"
+        const val SWITCH = "switch"
         const val STORY = "story"
         const val DATETIME = "datetime"
         const val CHAT = "chat"
@@ -73,6 +74,17 @@ object PigNative {
     /** "days|streak|best|quizzes|right|ex|exright|photos|stories|xp|level" */
     external fun weeklyStats(): String
 
+    // ── child profiles (multi-child households) ──
+    /** "id|name|grade" or "" (duplicate/invalid). */
+    external fun addProfile(name: String, grade: String): String
+    external fun removeProfile(id: String): Boolean
+    /** Switch by name or id; reloads per-child state. "id|name|grade" or "". */
+    external fun switchProfile(nameOrId: String): String
+    /** "id|name|grade|active;…" */
+    external fun listProfiles(): String
+    external fun activeGrade(): String
+    external fun activeName(): String
+
     /** Parsed classify() result. */
     sealed class Intent {
         data class LookupWord(val word: String) : Intent()
@@ -82,6 +94,7 @@ object PigNative {
         object MistakeSummary : Intent()
         object PhotoGrade : Intent()
         object MyProgress : Intent()
+        data class SwitchChild(val name: String) : Intent()
         object DailyStory : Intent()
         object DateTime : Intent()
         object Chat : Intent()
@@ -97,6 +110,7 @@ object PigNative {
             IntentMsg.SUMMARY -> Intent.MistakeSummary
             IntentMsg.PHOTO -> Intent.PhotoGrade
             IntentMsg.PROGRESS -> Intent.MyProgress
+            IntentMsg.SWITCH -> Intent.SwitchChild(parts.getOrElse(1) { "" })
             IntentMsg.STORY -> Intent.DailyStory
             IntentMsg.DATETIME -> Intent.DateTime
             else -> Intent.Chat

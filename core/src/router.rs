@@ -30,6 +30,8 @@ pub enum Intent {
     PhotoGrade,
     /// "我的进度" / "我几级了" → XP/level/streak card
     MyProgress,
+    /// "我是小明" / "切换到小红" → switch child profile
+    SwitchChild { name: String },
     /// "讲个错词故事" / "今天的故事" → daily mistake-word story
     DailyStory,
     /// "现在几点" / "明天几号" → local tool answer
@@ -51,6 +53,7 @@ const EXERCISE_TRIGGERS: &[&str] = &[
 const REVIEW_TRIGGERS: &[&str] = &["复习错题", "错题复习", "重做错题", "错题练习"];
 const PHOTO_TRIGGERS: &[&str] = &["拍照批改", "拍照判", "拍作业", "批改照片", "照片批改", "拍张作业"];
 const PROGRESS_TRIGGERS: &[&str] = &["我的进度", "我的等级", "我几级", "连续打卡", "学习进度", "我的经验", "打卡记录"];
+const SWITCH_TRIGGERS: &[&str] = &["我是", "切换到", "换成", "我是小朋友"];
 const SUMMARY_TRIGGERS: &[&str] = &["错题整理", "错题统计", "错题本", "哪些错", "错得最多", "薄弱"];
 const STORY_TRIGGERS: &[&str] = &["错词故事", "今天的故事", "每日故事", "讲个故事", "听故事", "故事"];
 const DT_TRIGGERS: &[&str] = &[
@@ -90,6 +93,19 @@ pub fn classify(text: &str, kb: &KnowledgeBase) -> Intent {
     for p in PROGRESS_TRIGGERS {
         if t.contains(p) {
             return Intent::MyProgress;
+        }
+    }
+    // "我是X" / "切换到X" — only when X looks like a name (short, no question)
+    for prefix in ["切换到", "换成", "我是"] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let name = rest.trim().trim_end_matches(['。', '！', '!', '呀', '哦', '啦']);
+            let n = name.chars().count();
+            if (1..=12).contains(&n)
+                && !name.contains("什么") && !name.contains("吗") && !name.contains("谁")
+                && !name.contains("喜欢") && !name.contains("讨厌") && !name.contains("每天")
+            {
+                return Intent::SwitchChild { name: name.to_string() };
+            }
         }
     }
     for e in EXERCISE_TRIGGERS {

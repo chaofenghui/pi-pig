@@ -17,6 +17,7 @@ use jni::sys::{jbyteArray, jint, jboolean, jstring};
 use jni::JNIEnv;
 use pi_pig_core::memory::CompanionMemory;
 use pi_pig_core::mistakes::{grade, MistakeBook};
+use pi_pig_core::profiles::ProfileBook;
 use pi_pig_core::progress::{LearnActivity, Progress};
 use pi_pig_core::router::{classify, story_prompt, Intent, WordBook};
 use pi_pig_core::{KnowledgeBase, Pig, PigMood};
@@ -28,6 +29,9 @@ static BOOK: Mutex<Option<WordBook>> = Mutex::new(None);
 static MISTAKES: Mutex<Option<MistakeBook>> = Mutex::new(None);
 static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
 static MEMORY: Mutex<Option<CompanionMemory>> = Mutex::new(None);
+static PROFILES: Mutex<Option<ProfileBook>> = Mutex::new(None);
+/// knowledge root (dir passed to reloadKnowledge), for profile paths
+static KB_ROOT: Mutex<String> = Mutex::new(String::new());
 /// (word, meaning) of a pending quiz turn, set by quiz_word
 static PENDING: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// exercise id of a pending exercise turn
@@ -59,7 +63,23 @@ pub extern "system" fn Java_com_pipig_app_PigNative_reloadKnowledge(
     };
     log(&format!("knowledge loaded: {} words, {} entries (dir={})", kb.vocab.len(), kb.textbooks.len(), dir));
     *KB.lock().unwrap() = Some(kb);
-    // the word book lives next to the knowledge files
+    *KB_ROOT.lock().unwrap() = dir.clone();
+    // profiles: multi-child households. Each child's data lives under
+    // <root>/profiles/<id>/; the active profile's state is loaded below.
+    let prof_path = format!("{}/profiles.json", dir.trim_end_matches('/'));
+    let profiles = if dir.is_empty() { ProfileBook::default() } else { ProfileBook::load(&prof_path) };
+    let child_dir = profiles.active()
+        .map(|p| ProfileBook::dir_for(&dir, &p.id))
+        .unwrap_or_else(|| dir.clone()); // no profiles yet → legacy flat layout
+    log(&format!("profiles: {} children, active={:?}, data dir={}",
+        profiles.profiles.len(), profiles.active().map(|p| p.name.clone()), child_dir));
+    *PROFILES.lock().unwrap() = Some(profiles);
+    load_child_state(&child_dir);
+}
+
+/// Load all per-child state (word book / mistakes / progress / memory) from
+/// a directory. Shared by reloadKnowledge and profile switching.
+fn load_child_state(dir: &str) {
     let book_path = format!("{}/book.json", dir.trim_end_matches('/'));
     *BOOK_DIR.lock().unwrap() = book_path.clone();
     let book = if dir.is_empty() { WordBook::default() } else { WordBook::load(&book_path) };
@@ -77,6 +97,9 @@ pub extern "system" fn Java_com_pipig_app_PigNative_reloadKnowledge(
     let mem = if dir.is_empty() { CompanionMemory::default() } else { CompanionMemory::load(&mempath) };
     log(&format!("companion memory: {} items", mem.items.len()));
     *MEMORY.lock().unwrap() = Some(mem);
+    // a pending quiz/exercise belongs to the previous child — drop it
+    *PENDING.lock().unwrap() = None;
+    *PENDING_EX.lock().unwrap() = None;
 }
 
 // ── intent routing (all sub-millisecond, no LLM) ──
@@ -101,6 +124,7 @@ pub extern "system" fn Java_com_pipig_app_PigNative_classify(
         Intent::MistakeSummary => "summary".into(),
         Intent::PhotoGrade => "photo".into(),
         Intent::MyProgress => "progress".into(),
+        Intent::SwitchChild { name } => format!("switch|{}", name),
         Intent::DailyStory => "story".into(),
         Intent::DateTime => "datetime".into(),
         Intent::Knowledge => "chat".into(), // knowledge questions ride the chat path (KB context)
@@ -447,6 +471,150 @@ pub extern "system" fn Java_com_pipig_app_PigNative_accessoryUnlockedAt(
 ) -> jstring {
     let name = pi_pig_core::accessory::unlocked_at(level as u32).unwrap_or("");
     env.new_string(name).unwrap().into_raw()
+}
+
+// ── child profiles (multi-child households) ──
+
+fn save_profiles() {
+    let root = KB_ROOT.lock().unwrap().clone();
+    if root.is_empty() { return; }
+    let guard = PROFILES.lock().unwrap();
+    if let Some(b) = guard.as_ref() {
+        b.save(&format!("{}/profiles.json", root.trim_end_matches('/')));
+    }
+}
+
+/// Add a child profile. Returns "id|name|grade" or "" (duplicate/invalid).
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_addProfile(
+    mut env: JNIEnv,
+    _class: JClass,
+    name: JString,
+    grade: JString,
+) -> jstring {
+    let name: String = env.get_string(&name).map(|v| v.into()).unwrap_or_default();
+    let grade: String = env.get_string(&grade).map(|v| v.into()).unwrap_or_default();
+    let mut guard = PROFILES.lock().unwrap();
+    let b = guard.get_or_insert_with(ProfileBook::default);
+    let out = match b.add(&name, &grade) {
+        Some(p) => {
+            // first profile: migrate legacy flat data into its directory
+            let root = KB_ROOT.lock().unwrap().clone();
+            if b.profiles.len() == 1 && !root.is_empty() {
+                let dst = ProfileBook::dir_for(&root, &p.id);
+                let _ = std::fs::create_dir_all(&dst);
+                for f in ["book.json", "mistakes.json", "progress.json", "memory.json"] {
+                    let src = format!("{}/{}", root.trim_end_matches('/'), f);
+                    let to = format!("{}/{}", dst, f);
+                    if std::path::Path::new(&src).exists() && !std::path::Path::new(&to).exists() {
+                        let _ = std::fs::rename(&src, &to);
+                    }
+                }
+            }
+            format!("{}|{}|{}", p.id, p.name, p.grade)
+        }
+        None => String::new(),
+    };
+    drop(guard);
+    save_profiles();
+    env.new_string(out).unwrap().into_raw()
+}
+
+/// Remove a profile and its data directory. Returns true if removed.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_removeProfile(
+    mut env: JNIEnv,
+    _class: JClass,
+    id: JString,
+) -> jboolean {
+    let id: String = env.get_string(&id).map(|v| v.into()).unwrap_or_default();
+    let mut guard = PROFILES.lock().unwrap();
+    let b = guard.get_or_insert_with(ProfileBook::default);
+    let removed = b.remove(&id);
+    let new_active = b.active().map(|p| p.id.clone());
+    drop(guard);
+    if removed {
+        let root = KB_ROOT.lock().unwrap().clone();
+        if !root.is_empty() {
+            let _ = std::fs::remove_dir_all(ProfileBook::dir_for(&root, &id));
+        }
+        save_profiles();
+        // reload whichever child is now active
+        let root = KB_ROOT.lock().unwrap().clone();
+        let dir = new_active.map(|aid| ProfileBook::dir_for(&root, &aid)).unwrap_or(root);
+        load_child_state(&dir);
+    }
+    removed as jboolean
+}
+
+/// Switch the active child by name (spoken "我是X") or id. Reloads all
+/// per-child state. Returns "id|name|grade" or "" if not found.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_switchProfile(
+    mut env: JNIEnv,
+    _class: JClass,
+    name_or_id: JString,
+) -> jstring {
+    let key: String = env.get_string(&name_or_id).map(|v| v.into()).unwrap_or_default();
+    let mut guard = PROFILES.lock().unwrap();
+    let b = guard.get_or_insert_with(ProfileBook::default);
+    let p = b.switch_by_name(&key).or_else(|| b.switch_by_id(&key));
+    let out = match p {
+        Some(ref p) => format!("{}|{}|{}", p.id, p.name, p.grade),
+        None => String::new(),
+    };
+    let dir = p.map(|p| {
+        let root = KB_ROOT.lock().unwrap().clone();
+        ProfileBook::dir_for(&root, &p.id)
+    });
+    drop(guard);
+    if let Some(d) = dir {
+        save_profiles();
+        let _ = std::fs::create_dir_all(&d);
+        load_child_state(&d);
+    }
+    env.new_string(out).unwrap().into_raw()
+}
+
+/// List profiles: "id|name|grade|active;…" (active=1/0).
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_listProfiles(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let guard = PROFILES.lock().unwrap();
+    let fallback = ProfileBook::default();
+    let b = guard.as_ref().unwrap_or(&fallback);
+    let out: Vec<String> = b.profiles.iter()
+        .map(|p| format!("{}|{}|{}|{}", p.id, p.name, p.grade, if p.id == b.active { 1 } else { 0 }))
+        .collect();
+    env.new_string(out.join(";")).unwrap().into_raw()
+}
+
+/// Active child's grade ("" if no profile) — drives quiz/exercise filtering.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_activeGrade(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let guard = PROFILES.lock().unwrap();
+    let fallback = ProfileBook::default();
+    let b = guard.as_ref().unwrap_or(&fallback);
+    let g = b.active().map(|p| p.grade.clone()).unwrap_or_default();
+    env.new_string(g).unwrap().into_raw()
+}
+
+/// Active child's name ("" if none).
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_activeName(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let guard = PROFILES.lock().unwrap();
+    let fallback = ProfileBook::default();
+    let b = guard.as_ref().unwrap_or(&fallback);
+    let n = b.active().map(|p| p.name.clone()).unwrap_or_default();
+    env.new_string(n).unwrap().into_raw()
 }
 
 // ── companion memory (all local) ──
