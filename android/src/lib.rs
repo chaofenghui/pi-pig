@@ -15,6 +15,7 @@
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jint, jboolean, jstring};
 use jni::JNIEnv;
+use pi_pig_core::memory::CompanionMemory;
 use pi_pig_core::mistakes::{grade, MistakeBook};
 use pi_pig_core::progress::{LearnActivity, Progress};
 use pi_pig_core::router::{classify, story_prompt, Intent, WordBook};
@@ -26,6 +27,7 @@ static KB: Mutex<Option<KnowledgeBase>> = Mutex::new(None);
 static BOOK: Mutex<Option<WordBook>> = Mutex::new(None);
 static MISTAKES: Mutex<Option<MistakeBook>> = Mutex::new(None);
 static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+static MEMORY: Mutex<Option<CompanionMemory>> = Mutex::new(None);
 /// (word, meaning) of a pending quiz turn, set by quiz_word
 static PENDING: Mutex<Option<(String, String)>> = Mutex::new(None);
 /// exercise id of a pending exercise turn
@@ -71,6 +73,10 @@ pub extern "system" fn Java_com_pipig_app_PigNative_reloadKnowledge(
     let prog = if dir.is_empty() { Progress::default() } else { Progress::load(&ppath) };
     log(&format!("progress: Lv.{} xp={} streak={}", prog.level, prog.xp, prog.streak));
     *PROGRESS.lock().unwrap() = Some(prog);
+    let mempath = format!("{}/memory.json", dir.trim_end_matches('/'));
+    let mem = if dir.is_empty() { CompanionMemory::default() } else { CompanionMemory::load(&mempath) };
+    log(&format!("companion memory: {} items", mem.items.len()));
+    *MEMORY.lock().unwrap() = Some(mem);
 }
 
 // ── intent routing (all sub-millisecond, no LLM) ──
@@ -441,6 +447,63 @@ pub extern "system" fn Java_com_pipig_app_PigNative_accessoryUnlockedAt(
 ) -> jstring {
     let name = pi_pig_core::accessory::unlocked_at(level as u32).unwrap_or("");
     env.new_string(name).unwrap().into_raw()
+}
+
+// ── companion memory (all local) ──
+
+/// Extract explicit self-statements from a child utterance, persist, and
+/// return newly remembered items as "kind|text;…" ("" if nothing new).
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_rememberFrom(
+    mut env: JNIEnv,
+    _class: JClass,
+    utterance: JString,
+) -> jstring {
+    let t: String = env.get_string(&utterance).map(|v| v.into()).unwrap_or_default();
+    let mut guard = MEMORY.lock().unwrap();
+    let m = guard.get_or_insert_with(CompanionMemory::default);
+    let added = m.extract(&t);
+    if !added.is_empty() {
+        let dir = BOOK_DIR.lock().unwrap().clone();
+        if let Some(parent) = std::path::Path::new(&dir).parent() {
+            m.save(parent.join("memory.json").to_str().unwrap_or("memory.json"));
+        }
+    }
+    let out: Vec<String> = added.iter().map(|(k, v)| format!("{}|{}", k, v)).collect();
+    env.new_string(out.join(";")).unwrap().into_raw()
+}
+
+/// Persona context (child profile + values guidance) for the system prompt.
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_memoryContext(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let guard = MEMORY.lock().unwrap();
+    let fallback = CompanionMemory::default();
+    let m = guard.as_ref().unwrap_or(&fallback);
+    env.new_string(m.persona_context()).unwrap().into_raw()
+}
+
+/// Weekly report card from local stats: "days|streak|best|quizzes|right|
+/// exercises|exright|photos|stories|xp|level" (all-time counters; the
+/// Kotlin side snapshots them weekly to compute the delta).
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_weeklyStats(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let guard = PROGRESS.lock().unwrap();
+    let fallback = Progress::default();
+    let p = guard.as_ref().unwrap_or(&fallback);
+    let out = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        p.days_active, p.streak, p.best_streak,
+        p.quizzes_total, p.quizzes_correct,
+        p.exercises_total, p.exercises_right,
+        p.photos_graded, p.stories, p.xp, p.level
+    );
+    env.new_string(out).unwrap().into_raw()
 }
 
 /// Mistake summary for "错题整理": "subject|chapter|wrong|due;…" top 8.

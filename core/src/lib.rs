@@ -3,11 +3,13 @@ use std::time::{Duration, Instant};
 
 pub mod accessory;
 pub mod knowledge;
+pub mod memory;
 pub mod mistakes;
 pub mod progress;
 pub mod router;
 pub use accessory::{aura_for_level, worn_for_level};
 pub use knowledge::KnowledgeBase;
+pub use memory::CompanionMemory;
 pub use mistakes::{grade, Exercise, MistakeBook};
 pub use progress::{LearnActivity, Progress};
 pub use router::{classify, story_prompt, Intent, WordBook};

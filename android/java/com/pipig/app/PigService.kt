@@ -101,8 +101,14 @@ class PigService : Service(), Choreographer.FrameCallback {
                 }.start()
             }
         }
+        if (intent?.action == ACTION_SHOW_PROGRESS) {
+            showBubble(PigNative.progressCard())
+            VoiceBox.speak(PigNative.progressCard())
+        }
         // OEMs drop alarms; re-arm on every service start (idempotent)
         StudyReminder.sync(this)
+        // weekly learning report (local stats, throttled to 7 days)
+        Thread { WeeklyReport.check(this) }.start()
         return START_STICKY
     }
 
@@ -516,9 +522,12 @@ class PigService : Service(), Choreographer.FrameCallback {
 
     private fun answerWithKnowledge(text: String): String {
         streamedThisTurn = false
-        var system = "你是桌面小猪宠物 Pi Pig 🐷，一只可爱温暖的小猪。说话要带语气词，比如'嗯嗯''哇''嘿嘿''呀''哦'，像小朋友一样活泼。用中文口语回答，最多2句话，适合语音朗读，不要列表和Markdown。认真听用户的问题，直接回答，不要说无关的话。"
+        var system = "你是桌面小猪宠物 Pi Pig 🐷，一只可爱温暖的小猪，也是小朋友的学习伙伴和好朋友。说话要带语气词，比如'嗯嗯''哇''嘿嘿''呀''哦'，像小朋友一样活泼。用中文口语回答，最多2句话，适合语音朗读，不要列表和Markdown。认真听用户的问题，直接回答，不要说无关的话。"
         val grade = getSharedPreferences("pipig", MODE_PRIVATE).getString("grade", "三年级") ?: "三年级"
         system += "\n用户是${grade}的学生，讲解要符合这个年级的认知水平，用词简单，多用生活例子。"
+        // companion memory: who the child is + values guidance (all local)
+        val mem = PigNative.memoryContext()
+        if (mem.isNotEmpty()) system += "\n\n" + mem
         val kb = PigNative.knowledgeContext(text)
         if (kb.isNotEmpty()) system += "\n\n" + kb
 
@@ -688,13 +697,32 @@ class PigService : Service(), Choreographer.FrameCallback {
         PigNative.setMood(2)
         showBubble("🤔 $text")
         Thread {
+            // companion memory: remember explicit self-statements (local only)
+            val remembered = rememberChild(text)
             // pending turns take priority over routing — a bare answer while
             // a quiz/exercise is pending is a guess, not a new question
             val quizReply = pendingQuiz?.let { gradeQuiz(text) }
             val exReply = if (quizReply == null) pendingExercise?.let { gradeExerciseTurn(text) } else null
             val reply = quizReply ?: exReply ?: routeAndAnswer(text)
-            handler.post { finishTurn(reply) }
+            val withAck = if (remembered.isNotEmpty() && !reply.startsWith("ERR:")) remembered + reply else reply
+            handler.post { finishTurn(withAck) }
         }.start()
+    }
+
+    /** Extract+persist child memories; returns a short warm acknowledgment. */
+    private fun rememberChild(text: String): String {
+        val raw = PigNative.rememberFrom(text)
+        if (raw.isEmpty()) return ""
+        val first = raw.split(";").firstOrNull()?.split("|") ?: return ""
+        if (first.size < 2) return ""
+        val (kind, value) = first[0] to first[1]
+        return when (kind) {
+            "name" -> "嗯嗯，记住啦，$value！以后我就这么叫你～ "
+            "like" -> "哇，原来你喜欢${value}呀，我记在心里啦！ "
+            "dislike" -> "好哦，我知道你不喜欢$value，不提起它～ "
+            "habit" -> "嗯嗯，我记住你的习惯啦～ "
+            else -> ""
+        }
     }
 
     /**
@@ -900,6 +928,7 @@ class PigService : Service(), Choreographer.FrameCallback {
         private val BUBBLE_TOKEN = Object()
         const val ACTION_GRADE_PHOTO = "com.pipig.app.GRADE_PHOTO"
         const val ACTION_STUDY_NUDGE = "com.pipig.app.STUDY_NUDGE"
+        const val ACTION_SHOW_PROGRESS = "com.pipig.app.SHOW_PROGRESS"
         const val EXTRA_IMAGE_PATH = "image_path"
     }
 }

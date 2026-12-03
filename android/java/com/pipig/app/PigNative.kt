@@ -66,6 +66,12 @@ object PigNative {
     external fun progressCard(): String
     /** Accessory name unlocked exactly at this level ("" if none). */
     external fun accessoryUnlockedAt(level: Int): String
+    /** Extract+persist memories from an utterance; "kind|text;…" of new items. */
+    external fun rememberFrom(utterance: String): String
+    /** Persona context: child profile + values guidance ("" if unknown). */
+    external fun memoryContext(): String
+    /** "days|streak|best|quizzes|right|ex|exright|photos|stories|xp|level" */
+    external fun weeklyStats(): String
 
     /** Parsed classify() result. */
     sealed class Intent {
