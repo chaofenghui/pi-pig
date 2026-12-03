@@ -85,13 +85,31 @@ class MainActivity : Activity() {
                     }
                 })
                 line.addView(Button(this).apply {
+                    text = "🎙录声纹"
+                    setOnClickListener {
+                        if (!ChildSafety.consented(this@MainActivity)) {
+                            Toast.makeText(this@MainActivity, "请先勾选家长同意", Toast.LENGTH_SHORT).show()
+                            return@setOnClickListener
+                        }
+                        PigNative.switchProfile(id)
+                        val i = Intent(this@MainActivity, PigService::class.java).apply {
+                            action = PigService.ACTION_ENROLL_VOICE
+                            putExtra(PigService.EXTRA_CHILD_NAME, name)
+                        }
+                        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+                        Toast.makeText(this@MainActivity, "让${name}对着小猪说3句话", Toast.LENGTH_LONG).show()
+                        finish()
+                    }
+                })
+                line.addView(Button(this).apply {
                     text = "删除"
                     setOnClickListener {
                         android.app.AlertDialog.Builder(this@MainActivity)
                             .setTitle("删除档案")
-                            .setMessage("删除${name}的档案会同时删除TA的记忆、错题本和进度，无法恢复。确定吗？")
+                            .setMessage("删除${name}的档案会同时删除TA的记忆、错题本、进度和声纹，无法恢复。确定吗？")
                             .setPositiveButton("删除") { _, _ ->
                                 PigNative.removeProfile(id)
+                                VoicePrint.remove(this@MainActivity, name)
                                 refreshProfiles()
                             }
                             .setNegativeButton("取消", null)

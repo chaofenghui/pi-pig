@@ -105,6 +105,10 @@ class PigService : Service(), Choreographer.FrameCallback {
             showBubble(PigNative.progressCard())
             VoiceBox.speak(PigNative.progressCard())
         }
+        if (intent?.action == ACTION_ENROLL_VOICE) {
+            val name = intent.getStringExtra(EXTRA_CHILD_NAME) ?: ""
+            if (name.isNotEmpty()) startEnrollment(name)
+        }
         // OEMs drop alarms; re-arm on every service start (idempotent)
         StudyReminder.sync(this)
         // weekly learning report (local stats, throttled to 7 days)
@@ -194,6 +198,8 @@ class PigService : Service(), Choreographer.FrameCallback {
         // Knowledge base: external files (auto-updated) override built-in data
         PigNative.reloadKnowledge(KnowledgeUpdater.dir(this).absolutePath)
         KnowledgeUpdater.checkAsync(this)
+        // Voiceprint model (CPU, bundled asset) — load off the main thread
+        Thread { VoicePrint.init(this) }.start()
 
         val dm = resources.displayMetrics
         screenW = dm.widthPixels
@@ -495,6 +501,22 @@ class PigService : Service(), Choreographer.FrameCallback {
         PigNative.setMood(2)
         showBubble("👂 听到了，让我想想…")
         Thread {
+            // stage 0: voiceprint identification — switch to the speaking child
+            // before any per-child state is touched. CPU ~100ms, runs alongside.
+            val speaker = VoicePrint.identify(wav)
+            if (speaker.isNotEmpty()) {
+                val cur = PigNative.activeName()
+                if (speaker != cur) {
+                    val r = PigNative.switchProfile(speaker)
+                    if (r.isNotEmpty()) {
+                        history.clear()
+                        pendingQuiz = null
+                        pendingExercise = null
+                        handler.post { showBubble("🎙 听出来是${speaker}啦！") }
+                        android.util.Log.i("PiPig", "voiceprint switched to $speaker")
+                    }
+                }
+            }
             val t0 = System.currentTimeMillis()
             // stage 1: fast transcription only (short output = low latency)
             val transcript = AudioBrain.transcribe(wav.absolutePath, this@PigService)
@@ -778,6 +800,66 @@ class PigService : Service(), Choreographer.FrameCallback {
         }
     }
 
+    // ── voiceprint enrollment ──
+    private var enrollingName: String? = null
+    private var enrollCount = 0
+    private val ENROLL_TARGET = 3
+
+    /** Record a few clips for a child and average their embeddings. */
+    private fun startEnrollment(name: String) {
+        if (listening || busy) {
+            showBubble("⏳ 等一下，现在正忙着呢")
+            return
+        }
+        VoicePrint.init(this)
+        if (!VoicePrint.ready) {
+            showBubble("⚠️ 声纹模型没加载好")
+            return
+        }
+        enrollingName = name
+        enrollCount = 0
+        showBubble("🎙 给${name}录声纹：请说一句话（第1/${ENROLL_TARGET}句）")
+        recordEnrollClip()
+    }
+
+    private fun recordEnrollClip() {
+        val wav = java.io.File(cacheDir, "enroll.wav")
+        val m = MicRecorder(wav)
+        mic = m
+        listening = true
+        m.start { file ->
+            handler.post {
+                listening = false
+                mic = null
+                val name = enrollingName
+                if (file == null || name == null) {
+                    enrollingName = null
+                    showBubble("😶 没听到声音，再点「录声纹」重试")
+                    return@post
+                }
+                Thread {
+                    val ok = VoicePrint.enroll(this, name, file)
+                    handler.post {
+                        if (!ok) {
+                            showBubble("😶 这句太短啦，再说长一点（第${enrollCount + 1}/${ENROLL_TARGET}句）")
+                            recordEnrollClip()
+                            return@post
+                        }
+                        enrollCount++
+                        if (enrollCount < ENROLL_TARGET) {
+                            showBubble("🎙 很好！再说一句不一样的（第${enrollCount + 1}/${ENROLL_TARGET}句）")
+                            recordEnrollClip()
+                        } else {
+                            enrollingName = null
+                            showBubble("✅ ${name}的声纹录好啦！以后你说话我就认得你～")
+                            VoiceBox.speak("${name}的声纹录好啦！以后你说话我就认得你～")
+                        }
+                    }
+                }.start()
+            }
+        }
+    }
+
     /** Switch to a sibling's profile; all per-child state reloads in Rust. */
     private fun switchChild(name: String): String {
         val r = PigNative.switchProfile(name)
@@ -954,6 +1036,8 @@ class PigService : Service(), Choreographer.FrameCallback {
         const val ACTION_GRADE_PHOTO = "com.pipig.app.GRADE_PHOTO"
         const val ACTION_STUDY_NUDGE = "com.pipig.app.STUDY_NUDGE"
         const val ACTION_SHOW_PROGRESS = "com.pipig.app.SHOW_PROGRESS"
+        const val ACTION_ENROLL_VOICE = "com.pipig.app.ENROLL_VOICE"
+        const val EXTRA_CHILD_NAME = "child_name"
         const val EXTRA_IMAGE_PATH = "image_path"
     }
 }

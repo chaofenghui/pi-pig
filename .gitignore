@@ -24,6 +24,12 @@ shot1.png
 # Third-party SDK binaries (GenieX AAR + deps) — re-downloadable from Maven Central
 /tools/geniex/
 
+# sherpa-onnx speaker runtime (.so) + model download cache — re-downloadable;
+# the .so are bundled into the APK from tools/sherpa-libs, model from assets
+/tools/speaker/
+/tools/sherpa-libs/
+/android/assets/campplus_zh.onnx
+
 # Raw dictionary downloads (90MB, re-downloadable from kajweb/dict + ECDICT);
 # only the converted core/data/*.json are committed
 /core/data/raw/
