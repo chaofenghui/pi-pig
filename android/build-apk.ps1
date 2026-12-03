@@ -59,7 +59,7 @@ $ResFlags = @()
 Get-ChildItem $CompiledRes -Filter *.flat | ForEach-Object { $ResFlags += @("-R", $_.FullName) }
 & "$BT\aapt2.exe" link -o "$Out\apk\base.apk" -I $Platform --manifest $Manifest `
     -A "$Root\assets" --auto-add-overlay --min-sdk-version 27 --target-sdk-version 34 `
-    --version-code 11 --version-name 0.10.0 @ResFlags
+    --version-code 12 --version-name 0.11.0 @ResFlags
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[5/7] package dex + native lib" -ForegroundColor Cyan

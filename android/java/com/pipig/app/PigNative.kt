@@ -64,6 +64,8 @@ object PigNative {
     external fun awardXp(kind: String): String
     /** Progress card text for "我的进度". */
     external fun progressCard(): String
+    /** Accessory name unlocked exactly at this level ("" if none). */
+    external fun accessoryUnlockedAt(level: Int): String
 
     /** Parsed classify() result. */
     sealed class Intent {

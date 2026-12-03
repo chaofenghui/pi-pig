@@ -432,6 +432,17 @@ pub extern "system" fn Java_com_pipig_app_PigNative_progressCard(
     env.new_string(p.card()).unwrap().into_raw()
 }
 
+/// Accessory name unlocked exactly at this level ("" if none).
+#[no_mangle]
+pub extern "system" fn Java_com_pipig_app_PigNative_accessoryUnlockedAt(
+    mut env: JNIEnv,
+    _class: JClass,
+    level: jint,
+) -> jstring {
+    let name = pi_pig_core::accessory::unlocked_at(level as u32).unwrap_or("");
+    env.new_string(name).unwrap().into_raw()
+}
+
 /// Mistake summary for "错题整理": "subject|chapter|wrong|due;…" top 8.
 #[no_mangle]
 pub extern "system" fn Java_com_pipig_app_PigNative_mistakeSummary(
@@ -614,6 +625,25 @@ pub extern "system" fn Java_com_pipig_app_PigNative_tick(
                 let bot = raw[i10 + c] as f32 * (1.0 - wx) + raw[i11 + c] as f32 * wx;
                 out[dst + c] = (top * (1.0 - wy) + bot * wy).round() as u8;
             }
+        }
+    }
+    // Accessories + aura: painted after the sprite scale, anchored to the
+    // same face fractions as the desktop GDI painter. Level comes from the
+    // progress book; nothing is drawn below Lv.3.
+    {
+        let level = PROGRESS.lock().unwrap().as_ref().map(|p| p.level).unwrap_or(1);
+        let worn = pi_pig_core::accessory::worn_for_level(level);
+        let aura = pi_pig_core::accessory::aura_for_level(level);
+        if !worn.is_empty() || aura.is_some() {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+            pi_pig_core::accessory::paint(
+                &mut out, out_w, out_h,
+                pig.width, pig.height, y_off as i32,
+                name, &worn, aura, t,
+            );
         }
     }
     *FRAME_DIMS.lock().unwrap() = (out_w, out_h);

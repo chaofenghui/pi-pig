@@ -1,10 +1,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod accessory;
 pub mod knowledge;
 pub mod mistakes;
 pub mod progress;
 pub mod router;
+pub use accessory::{aura_for_level, worn_for_level};
 pub use knowledge::KnowledgeBase;
 pub use mistakes::{grade, Exercise, MistakeBook};
 pub use progress::{LearnActivity, Progress};

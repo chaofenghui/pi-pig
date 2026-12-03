@@ -787,6 +787,8 @@ class PigService : Service(), Choreographer.FrameCallback {
         if (xp > 0) sb.append("✨+${xp}经验")
         if (levelUp > 0) {
             sb.append(" 🎊升级啦！现在是Lv.$levelUp！")
+            val acc = PigNative.accessoryUnlockedAt(levelUp)
+            if (acc.isNotEmpty()) sb.append("🎁解锁新装扮：$acc！快看小猪！")
             handler.post { PigNative.setMood(1) }
         }
         if (daily && streak >= 2) sb.append(" 🔥已连续学习${streak}天！")
