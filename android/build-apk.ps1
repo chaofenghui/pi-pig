@@ -33,14 +33,19 @@ $env:JAVA_OPTS = "-Xmx1g -Dfile.encoding=UTF-8"
 # values that contain ';' (each jar after the first is treated as a source file).
 $KotlinCompilerJar = "$Kotlinc\lib\kotlin-compiler.jar"
 & $Java -Xmx1g "-Dfile.encoding=UTF-8" -cp $KotlinCompilerJar org.jetbrains.kotlin.cli.jvm.K2JVMCompiler `
-    "$Root\java\com\pipig\app\PigNative.kt" "$Root\java\com\k2fsa\sherpa\onnx\Speaker.kt" "$Root\java\com\pipig\app\VoicePrint.kt" "$Root\java\com\pipig\app\DeviceTier.kt" "$Root\java\com\pipig\app\SecurePrefs.kt" "$Root\java\com\pipig\app\ChildSafety.kt" "$Root\java\com\pipig\app\StudyReminder.kt" "$Root\java\com\pipig\app\WeeklyReport.kt" "$Root\java\com\pipig\app\LocalBrain.kt" "$Root\java\com\pipig\app\AudioBrain.kt" "$Root\java\com\pipig\app\VisionBrain.kt" "$Root\java\com\pipig\app\CloudBrain.kt" "$Root\java\com\pipig\app\MicRecorder.kt" "$Root\java\com\pipig\app\VoiceBox.kt" "$Root\java\com\pipig\app\KnowledgeUpdater.kt" "$Root\java\com\pipig\app\CaptureActivity.kt" "$Root\java\com\pipig\app\MainActivity.kt" "$Root\java\com\pipig\app\PigService.kt" `
+    "$Root\java\com\pipig\app\PigNative.kt" "$Root\java\com\k2fsa\sherpa\onnx\Speaker.kt" "$Root\java\com\k2fsa\sherpa\onnx\Tts.kt" "$Root\java\com\pipig\app\VoicePrint.kt" "$Root\java\com\pipig\app\NeuralVoice.kt" "$Root\java\com\pipig\app\DeviceTier.kt" "$Root\java\com\pipig\app\SecurePrefs.kt" "$Root\java\com\pipig\app\ChildSafety.kt" "$Root\java\com\pipig\app\StudyReminder.kt" "$Root\java\com\pipig\app\WeeklyReport.kt" "$Root\java\com\pipig\app\LocalBrain.kt" "$Root\java\com\pipig\app\AudioBrain.kt" "$Root\java\com\pipig\app\VisionBrain.kt" "$Root\java\com\pipig\app\CloudBrain.kt" "$Root\java\com\pipig\app\MicRecorder.kt" "$Root\java\com\pipig\app\VoiceBox.kt" "$Root\java\com\pipig\app\KnowledgeUpdater.kt" "$Root\java\com\pipig\app\CaptureActivity.kt" "$Root\java\com\pipig\app\MainActivity.kt" "$Root\java\com\pipig\app\PigService.kt" `
     -cp "$Platform;$Kotlinc\lib\kotlin-stdlib.jar;$GxJar;$CoroutinesCore;$CoroutinesAndroid;$Annotations" -no-stdlib -d "$Out\classes" -jvm-target 17 -nowarn
 if ($LASTEXITCODE -ne 0) { throw "kotlinc failed" }
 
 Write-Host "[3/7] d8 (dex)" -ForegroundColor Cyan
 $ClassFiles = Get-ChildItem "$Out\classes" -Recurse -Filter *.class | ForEach-Object { $_.FullName }
 $KotlinStdlib = $StdlibNew
-& "$BT\d8.bat" --release --lib $Platform --min-api 27 --output "$Out\apk" $ClassFiles $KotlinStdlib $GxJar $CoroutinesCore $CoroutinesAndroid
+# jar the classes first: passing hundreds of .class paths overflows the
+# Windows command-line limit once the app grows
+$ClassesJar = "$Out\obj\classes.jar"
+& "$JavaHome\bin\jar.exe" cf $ClassesJar -C "$Out\classes" .
+if ($LASTEXITCODE -ne 0) { throw "jar failed" }
+& "$BT\d8.bat" --release --lib $Platform --min-api 27 --output "$Out\apk" $ClassesJar $KotlinStdlib $GxJar $CoroutinesCore $CoroutinesAndroid
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Write-Host "[4/7] aapt2 compile+link" -ForegroundColor Cyan
@@ -59,7 +64,7 @@ $ResFlags = @()
 Get-ChildItem $CompiledRes -Filter *.flat | ForEach-Object { $ResFlags += @("-R", $_.FullName) }
 & "$BT\aapt2.exe" link -o "$Out\apk\base.apk" -I $Platform --manifest $Manifest `
     -A "$Root\assets" --auto-add-overlay --min-sdk-version 27 --target-sdk-version 34 `
-    --version-code 15 --version-name 0.14.0 @ResFlags
+    --version-code 16 --version-name 0.15.0 @ResFlags
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
 Write-Host "[5/7] package dex + native lib" -ForegroundColor Cyan

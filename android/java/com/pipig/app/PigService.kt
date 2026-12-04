@@ -764,6 +764,24 @@ class PigService : Service(), Choreographer.FrameCallback {
             val label = VoiceBox.nextVoice(this)
             return if (label.isEmpty()) "这台设备只有一个中文声音哦～" else "好呀，换成 $label 啦！再说句话听听？"
         }
+        // character voice by name: "用刻晴的声音" / "切换刻晴" / "系统声音"
+        if (text.contains("系统声音") || text.contains("默认声音")) {
+            NeuralVoice.select(this, "")
+            NeuralVoice.release()
+            return "好呀，换回系统声音啦～"
+        }
+        for (c in NeuralVoice.CHARACTERS) {
+            val short = c.label.substringBefore("（")
+            if (text.contains(short) && (text.contains("声音") || text.contains("切换") || text.contains("用"))) {
+                NeuralVoice.select(this, c.id)
+                if (NeuralVoice.isDownloaded(this, c.id)) {
+                    NeuralVoice.ensure(this)
+                    return "好呀，换成${c.label}的声音啦！再说句话听听？"
+                }
+                NeuralVoice.ensure(this)
+                return "${c.label}的声音还没下载，我正在下载（约120MB，仅首次），好了就用新声音跟你说话～"
+            }
+        }
         val intent = PigNative.parseIntent(PigNative.classify(text))
         android.util.Log.i("PiPig", "intent: $intent")
         return when (intent) {

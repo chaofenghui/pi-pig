@@ -28,6 +28,12 @@ object VoiceBox {
     private var tts: TextToSpeech? = null
     private var ready = false
     @Volatile private var speaking = false
+    /** When a neural character voice is selected+ready, route through it. */
+    private var appCtx: Context? = null
+    private val neuralActive: Boolean get() {
+        val ctx = appCtx ?: return false
+        return NeuralVoice.isSelected(ctx) && NeuralVoice.state == "ready"
+    }
 
     /** Chinese voices discovered on the engine, name → display label. */
     private var voices: List<Pair<String, String>> = emptyList()
@@ -41,6 +47,9 @@ object VoiceBox {
     fun init(ctx: Context, onReady: (() -> Unit)? = null) {
         if (tts != null) return
         val app = ctx.applicationContext
+        appCtx = app
+        // neural character voice: preload if selected (async, non-blocking)
+        if (NeuralVoice.isSelected(app)) NeuralVoice.ensure(app)
         tts = TextToSpeech(app) { status ->
             if (status != TextToSpeech.SUCCESS) {
                 Log.w(TAG, "tts init failed: $status")
@@ -142,7 +151,9 @@ object VoiceBox {
      */
     @Synchronized
     fun feed(chunk: String) {
-        if (!ready || chunk.isEmpty()) return
+        if (chunk.isEmpty()) return
+        if (neuralActive) { NeuralVoice.feed(chunk); return }
+        if (!ready) return
         buffer.append(chunk)
         var i = 0
         val b = buffer
@@ -164,6 +175,7 @@ object VoiceBox {
     /** Generation done: flush the remaining buffer as the final sentence. */
     @Synchronized
     fun finishStream() {
+        if (neuralActive) { NeuralVoice.finishStream(); return }
         val rest = buffer.toString().trim()
         buffer.setLength(0)
         if (rest.isNotEmpty()) {
@@ -186,6 +198,7 @@ object VoiceBox {
     /** One-shot speak (non-streaming path: template answers, bubbles). */
     @Synchronized
     fun speak(text: String) {
+        if (neuralActive) { NeuralVoice.speak(clean(text)); return }
         if (!ready) return
         stop()
         speakNow(clean(text), last = true)
@@ -193,13 +206,14 @@ object VoiceBox {
 
     @Synchronized
     fun stop() {
+        NeuralVoice.stop()
         pending.clear()
         buffer.setLength(0)
         speaking = false
         try { tts?.stop() } catch (_: Exception) {}
     }
 
-    val isSpeaking: Boolean get() = speaking
+    val isSpeaking: Boolean get() = speaking || (neuralActive && NeuralVoice.speaking)
 
     private fun speakNow(sentence: String, last: Boolean) {
         val t = tts ?: return

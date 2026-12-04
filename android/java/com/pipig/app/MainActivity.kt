@@ -260,6 +260,56 @@ class MainActivity : Activity() {
             }
         })
 
+        // ── neural character voices (anime/game timbres, VITS on CPU) ──
+        root.addView(TextView(this).apply {
+            text = "🌟 人物声音（动画/游戏角色音色，首次下载约120MB）"
+            textSize = 13f; setPadding(0, pad, 0, 0)
+        })
+        val charNames = arrayOf("系统声音（默认）") + NeuralVoice.CHARACTERS.map { it.label }.toTypedArray()
+        val charSpinner = android.widget.Spinner(this)
+        charSpinner.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, charNames)
+        val curChar = NeuralVoice.selected(this)
+        charSpinner.setSelection(if (curChar.isEmpty()) 0 else NeuralVoice.CHARACTERS.indexOfFirst { it.id == curChar } + 1)
+        root.addView(charSpinner)
+        val charStatus = TextView(this).apply { textSize = 12f }
+        root.addView(charStatus)
+        root.addView(Button(this).apply {
+            text = "🔊 试听人物声音"
+            setOnClickListener {
+                val pos = charSpinner.selectedItemPosition
+                if (pos == 0) {
+                    NeuralVoice.select(this@MainActivity, "")
+                    NeuralVoice.release()
+                    VoiceBox.speak("你好呀！我是小猪皮皮，这是系统声音。")
+                    charStatus.text = "已切回系统声音"
+                    return@setOnClickListener
+                }
+                val c = NeuralVoice.CHARACTERS[pos - 1]
+                NeuralVoice.select(this@MainActivity, c.id)
+                charStatus.text = "⏳ 准备${c.label}的声音…"
+                isEnabled = false
+                NeuralVoice.ensure(this@MainActivity) { ok ->
+                    runOnUiThread {
+                        isEnabled = true
+                        if (ok) {
+                            charStatus.text = "✅ ${c.label}就绪"
+                            NeuralVoice.speak("你好呀！我是小猪皮皮，以后由我用这个声音陪你学习哦！")
+                        } else {
+                            charStatus.text = "⚠️ 下载或加载失败，请重试（需联网）"
+                        }
+                    }
+                }
+                // progress ticker while downloading
+                Thread {
+                    while (NeuralVoice.state == "downloading" || NeuralVoice.state == "loading") {
+                        val st = NeuralVoice.statusLine()
+                        runOnUiThread { charStatus.text = st }
+                        Thread.sleep(1000)
+                    }
+                }.start()
+            }
+        })
+
         // Voice picker: the engine's Chinese voices, with a preview button.
         // Naturalness matters most for a tutor — let the child pick the one
         // they like listening to.
