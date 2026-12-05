@@ -12,6 +12,7 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="Pi Pig"
@@ -47,6 +48,15 @@
             <intent-filter>
                 <action android:name="com.pipig.app.REMINDER_FIRE" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".AppUpdater$InstallReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.pipig.app.UPDATE_DOWNLOAD" />
+                <action android:name="com.pipig.app.UPDATE_INSTALL_STATUS" />
             </intent-filter>
         </receiver>
 

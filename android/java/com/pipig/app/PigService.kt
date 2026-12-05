@@ -198,6 +198,8 @@ class PigService : Service(), Choreographer.FrameCallback {
         // Knowledge base: external files (auto-updated) override built-in data
         PigNative.reloadKnowledge(KnowledgeUpdater.dir(this).absolutePath)
         KnowledgeUpdater.checkAsync(this)
+        // app self-update: pull new APKs from GitHub Releases (throttled 1/day)
+        AppUpdater.checkAsync(this)
         // Voiceprint model (CPU, bundled asset) — load off the main thread
         Thread { VoicePrint.init(this) }.start()
 

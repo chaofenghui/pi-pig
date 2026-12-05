@@ -1,0 +1,10 @@
+{
+ "info": {
+  "versionCode": "18",
+  "versionName": "0.16.0",
+  "sha256": "b5923a0e257c35309e09765b34b485cb8a93816c738e4a89f96bc0ce56e8867c",
+  "url": "https://github.com/chaofenghui/pi-pig/releases/download/v0.16.0/PiPig-android.apk",
+  "notes": "新增应用内自动更新；设置页可滚动、保存按钮固定可见"
+ },
+ "sig": "outwlZjfp1ngKUwKx9n/ttiDm8vf/0WxEcBEtKSoEJ0Vo63lCG+r4CWsAyQTGnYTnHzXWO1txlMFx5UoIovZN30Mo6Fp93i31jb7JAO6UGUypfhBGYB3sdoX9vwsoQUB/fNYAPfV1o1UP4QX1sc58Sdf2zO7jdTkFxWG7oR/eggrpvVt7EaI3dTkPN5Ducqrnb/yFQJaNcE9Vee9GO2w1tT0CjsBY1vPT/B9y1mgF/mDUMyEYG70ZzV9Pj0qhcbuM0YsNNkIGNkqY7NrvTy1nVS2XaU3/ytu/XkJxFFgpJqhLqzSh1ce1G0SXuaBcL6BVKbB/+vpKYUnIKdN1QA0CA=="
+}

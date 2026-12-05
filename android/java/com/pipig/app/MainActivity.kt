@@ -396,6 +396,27 @@ class MainActivity : Activity() {
                 }
             }
         })
+        // App self-update: manual check button (auto-check runs daily in service)
+        val updStatus = TextView(this).apply {
+            textSize = 13f; setPadding(0, pad / 2, 0, 0)
+            text = "📦 应用版本：v" + packageManager.getPackageInfo(packageName, 0).versionName +
+                "（每天自动检查新版本）"
+        }
+        root.addView(updStatus)
+        root.addView(Button(this).apply {
+            text = "🔄 检查应用更新"
+            setOnClickListener {
+                isEnabled = false
+                updStatus.text = "📦 正在检查新版本…"
+                AppUpdater.checkAsync(this@MainActivity, force = true) { msg ->
+                    runOnUiThread {
+                        isEnabled = true
+                        updStatus.text = "📦 $msg"
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        })
         setContentView(page)
 
         // Permission granted → straight to the pig (on-device brain needs no key).
