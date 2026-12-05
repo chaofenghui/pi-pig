@@ -27,6 +27,22 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad * 2, pad, pad)
         }
+        // The settings page outgrew one screen (profiles, voices, reminder…).
+        // Without a ScrollView everything below the fold — including the SAVE
+        // button — was unreachable. Scroll body + pinned save bar at the bottom.
+        val scroll = android.widget.ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        scroll.addView(root)
+        val page = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(scroll)
+        val saveBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, pad / 2)
+            setBackgroundColor(0xFFF7F2F4.toInt())
+        }
+        page.addView(saveBar)
         root.addView(TextView(this).apply {
             text = "🐷 Pi Pig — 语音桌面小猪"
             textSize = 22f
@@ -176,11 +192,13 @@ class MainActivity : Activity() {
         val key = field("API Key（可选：不填则纯端侧；加密存储）", "api_key_display", SecurePrefs.apiKey(this), password = true)
         val model = field("云端模型（可选）", "model", "deepseek-chat")
 
-        root.addView(Button(this).apply {
-            text = "保存并启动小猪"
+        // SAVE lives in the pinned bottom bar — always visible, never scrolled away
+        saveBar.addView(Button(this).apply {
+            text = "💾 保存并启动小猪"
             setOnClickListener {
                 if (!consent.isChecked) {
                     Toast.makeText(this@MainActivity, "请家长先勾选同意说明，再启动小猪", Toast.LENGTH_LONG).show()
+                    scroll.post { scroll.smoothScrollTo(0, consent.top) }
                     return@setOnClickListener
                 }
                 ChildSafety.recordConsent(this@MainActivity, cloudOk.isChecked)
@@ -378,7 +396,7 @@ class MainActivity : Activity() {
                 }
             }
         })
-        setContentView(root)
+        setContentView(page)
 
         // Permission granted → straight to the pig (on-device brain needs no key).
         // Pass force_settings=true (adb or long-press shortcut) to always show settings.
